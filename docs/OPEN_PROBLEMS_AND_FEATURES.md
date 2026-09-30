@@ -20,3 +20,15 @@
 ## 5. Out of Stock / Substitutions
 *   *Problem:* If an item is universally out of stock, V1's "Infinity" pricing will cause the algorithm to fail. 
 *   *Requirement:* Implement a fallback mechanism where the LLM suggests an alternative (e.g., 1L milk instead of 2L) and re-runs the pricing matrix.
+
+## 6. Promotions & Club Prices
+*   *Problem:* V1 prices every item at its regular shelf price. Chains also publish promotion files (multi-buy deals like "2 for 20 NIS", percentage discounts, club-member prices), which are often where the real savings are.
+*   *Requirement:* Ingest the promo files and let the optimizer apply deals per store, including deals that only trigger at certain quantities or basket values.
+
+## 7. Item Quantities
+*   *Problem:* The optimizer treats each list entry as a single unit. "3 x milk" can only be expressed by repeating the item, and quantity-based promotions cannot be modeled.
+*   *Requirement:* Carry an explicit quantity per item from the NLP layer through to the optimizer and the JSON output.
+
+## 8. Search Scalability
+*   *Problem:* The combinatorial search evaluates 2^K - 1 store combinations. This is trivial for K ≤ 8 chains, but infeasible if stores become individual branches (dozens per city) and prices are compared per branch.
+*   *Requirement:* Either keep K small (one branch per chain per city) or replace brute force with an integer-programming or pruned search.
