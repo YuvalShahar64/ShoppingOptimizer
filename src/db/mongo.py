@@ -5,20 +5,23 @@ from typing import Any, Dict, List, Optional
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ASCENDING, UpdateOne
 
+from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_URI = "mongodb://localhost:27017"
-DEFAULT_DB_NAME = "shopping_optimizer"
-
 
 class DatabaseManager:
-    def __init__(self, uri: Optional[str] = None, db_name: str = DEFAULT_DB_NAME):
-        # An explicit uri wins, then MONGODB_URI, then a local server.
-        self.uri = uri or os.environ.get("MONGODB_URI") or DEFAULT_URI
-        self.client = AsyncIOMotorClient(self.uri, serverSelectionTimeoutMS=5000)
-        self.db = self.client[db_name]
+    def __init__(self, uri: Optional[str] = None, db_name: Optional[str] = None):
+        # An explicit uri wins, then MONGODB_URI (from the environment or .env,
+        # which src.config loads).
+        self.uri = uri or os.getenv("MONGODB_URI")
+        if not self.uri:
+            raise RuntimeError("MONGODB_URI is not set; copy .env.example to .env")
+        self.client = AsyncIOMotorClient(
+            self.uri, serverSelectionTimeoutMS=settings.database.server_selection_timeout_ms
+        )
+        self.db = self.client[db_name or settings.database.name]
         self.branches = self.db["branches"]
         self.products = self.db["products"]
         self.prices = self.db["prices"]

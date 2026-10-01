@@ -66,7 +66,7 @@ def test_price_row_maps_to_schema():
 def test_private_label_by_manufacturer_is_excluded():
     row = price_row(itemname="אפונה 1 ק\"ג", manufacturename="רמי לוי")
 
-    assert is_private_label(row, "RamiLevy")
+    assert is_private_label(row)
     assert price_row_to_record(row, "RamiLevy", "2026-10-01") is None
 
 
@@ -76,17 +76,18 @@ def test_private_label_by_item_name_is_excluded():
     assert price_row_to_record(row, "Shufersal", "2026-10-01") is None
 
 
-def test_another_chains_brand_is_not_a_private_label_here():
-    # A Shufersal-branded item sold at Rami Levy is not Rami Levy's private label.
+def test_any_configured_chain_brand_is_a_private_label():
+    # private_label_keywords is one list for all chains, so a Shufersal-branded
+    # item is excluded wherever it is sold.
     row = price_row(itemname="חלה קלועה שופרסל")
 
-    assert not is_private_label(row, "RamiLevy")
+    assert is_private_label(row)
 
 
 def test_word_containing_parti_is_not_a_private_label():
     row = price_row(manufacturename="אגודת הכורמים הקואופרטיב")
 
-    assert not is_private_label(row, "Shufersal")
+    assert not is_private_label(row)
 
 
 def test_internal_item_code_is_kept_with_chain_prefixed_barcode():

@@ -13,7 +13,13 @@ python -m venv venv
 venv\Scripts\activate          # Windows
 # source venv/bin/activate     # macOS / Linux
 pip install -r requirements-dev.txt
+copy .env.example .env         # Windows; `cp` on macOS / Linux
 ```
+
+## Configuration
+
+- **`config.json`** holds the tunable settings: target chains, online-branch and private-label keywords, the download folder, how many days of price files to fetch, the database name, and the default delivery fee. It is loaded and validated at startup by `src/config.py` (`from src.config import settings`); an unknown or misspelled key is an error.
+- **`.env`** holds secrets and machine-specific values (`MONGODB_URI`, `ANTHROPIC_API_KEY`). It is git-ignored; `.env.example` is the committed template. Variables already set in your environment take precedence over `.env`.
 
 ## Usage
 
@@ -25,11 +31,14 @@ Currently this echoes the list to stderr and exits. stdout is reserved for the f
 
 ## MongoDB
 
-The pipeline writes to `mongodb://localhost:27017` (database `shopping_optimizer`), or to `MONGODB_URI` if set. To run one locally with Docker:
+The pipeline connects to `MONGODB_URI` from `.env` (default in `.env.example`: `mongodb://localhost:27017`), database `shopping_optimizer`. To run one locally, with the mongo-express web UI, use Docker Compose:
 
 ```bash
-docker run -d --name shopping-mongo -p 127.0.0.1:27017:27017 -v shopping-mongo-data:/data/db mongo:7
+docker compose up -d      # MongoDB on localhost:27017, mongo-express on http://localhost:8081
+docker compose stop       # stop both; data is kept in the shopping-mongo-data volume
 ```
+
+Both ports are bound to `127.0.0.1` only. MongoDB has no password, and mongo-express's login prompt is off, which is only safe because neither is reachable from other machines.
 
 Collections: `branches` (one online branch per chain), `products` (keyed by barcode; chain-internal codes are prefixed, e.g. `rami_levy_100`), and `prices` (latest price per product per branch).
 
@@ -39,7 +48,7 @@ Collections: `branches` (one online branch per chain), `products` (keyed by barc
 python -m src.pipeline.updater
 ```
 
-Downloads the `Stores` files for the V1 chains (via [il-supermarket-scraper](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-scarpers)), picks each chain's single online branch (StoreType 2/3, or an online keyword in the branch name), then downloads only those branches' `PriceFull` files from today or yesterday. It parses them (via [il-supermarket-parser](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-parsers)), drops private labels, validates the records with Pydantic, upserts them into MongoDB, and deletes superseded price files. `python -m src.pipeline.updater --no-download` reloads the files already on disk. `python tests/test_db_queries.py` prints a sample branch, product and price. A run takes about a minute and keeps ~30 MB in your temp folder. Some chain sites are only reachable from Israel.
+Downloads the `Stores` files for the V1 chains (via [il-supermarket-scraper](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-scarpers)), picks each chain's single online branch (StoreType 2/3, or an online keyword in the branch name), then downloads only those branches' `PriceFull` files from today or yesterday into `dumps/`. It parses them (via [il-supermarket-parser](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-parsers)), drops private labels, validates the records with Pydantic, upserts them into MongoDB, and deletes superseded price files. `python -m src.pipeline.updater --no-download` reloads the files already on disk. `python tests/test_db_queries.py` prints a sample branch, product and price. A run takes about a minute and keeps ~30 MB on disk. Some chain sites are only reachable from Israel.
 
 ## Tests
 

@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import sys
-import tempfile
 from typing import List, Dict, Any, Optional
 
 from il_supermarket_scarper import ScarpingTask, FileTypesFilters, DumpFolderNames
@@ -13,12 +12,18 @@ from il_supermarket_parsers.parser_factory import ParserFactory
 from il_supermarket_parsers.utils.loading_utils import DumpFile, file_name_to_components
 from pydantic import ValidationError
 
+from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
 from src.db.mongo import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
-# Our chain label -> the enum name shared by the scraper and parser packages.
+# Tunable settings (target chains, keywords, output folder, days of price files)
+# live in config.json. The constants below are facts about the published data
+# and the packages, not settings.
+
+# Every chain config.json may target: our chain label -> the enum name shared
+# by the scraper and parser packages.
 CHAIN_PACKAGE_NAMES = {
     "RamiLevy": "RAMI_LEVY",
     "Shufersal": "SHUFERSAL",
@@ -30,19 +35,10 @@ CHAIN_SLUGS = {
     "Shufersal": "shufersal",
 }
 
-# The price files carry no private-label flag. Chains brand their own products
-# with the chain name, in the manufacturer field or the item name.
-PRIVATE_LABEL_MARKERS = {
-    "RamiLevy": ["רמי לוי"],
-    "Shufersal": ["שופרסל"],
-}
-GENERIC_PRIVATE_LABEL_MARKER = "מותג פרטי"
-
 # V1 location strategy: each chain is priced by its single online fulfillment
 # branch. The Stores files mark it with StoreType 2 (online) or 3 (physical +
-# online); branch-name keywords are a fallback when a chain omits the type.
+# online); the configured branch-name keywords are a fallback.
 ONLINE_STORE_TYPES = {"2", "3"}
-ONLINE_BRANCH_KEYWORDS = ["online", "אינטרנט", "משלוח", "מרלוג"]
 
 # Per the price-transparency regulations, ItemType 0 is a chain-internal code.
 # Chains don't apply it consistently (Rami Levy lists produce such as tomatoes as
@@ -56,16 +52,14 @@ MIN_UNIVERSAL_BARCODE_LENGTH = 8
 NAME_FIELDS = ["itemname", "itemnm", "manufactureritemdescription"]
 MANUFACTURER_FIELDS = ["manufacturename", "manufacturername"]
 
-# Chain servers keep weeks of history. Only today's and yesterday's price files
-# are fetched, since today's may not be published yet when the job runs.
-PRICE_FILE_DAYS = 2
-
 
 class SupermarketDataPipeline:
     def __init__(self, output_dir: Optional[str] = None):
-        self.output_dir = output_dir or os.path.join(tempfile.gettempdir(), "supermarket_data")
-        # V1 uses only chains whose online branch publishes its own prices.
-        self.target_chains = ["RamiLevy", "Shufersal"]
+        self.output_dir = output_dir or str(settings.scraper.output_path)
+        self.target_chains = list(settings.scraper.target_chains)
+        unknown = [c for c in self.target_chains if c not in CHAIN_PACKAGE_NAMES]
+        if unknown:
+            raise ValueError(f"Unsupported target_chains {unknown}; supported: {list(CHAIN_PACKAGE_NAMES)}")
 
     def download_stores(self) -> List[str]:
         """
@@ -88,7 +82,7 @@ class SupermarketDataPipeline:
         if not online_branches:
             return []
         today = now_in_israel().date()
-        dates = [today - datetime.timedelta(days=d) for d in range(PRICE_FILE_DAYS)]
+        dates = [today - datetime.timedelta(days=d) for d in range(settings.scraper.price_file_days)]
         self._scrape([FileTypesFilters.PRICE_FULL_FILE.name], online_price_file_regex(online_branches, dates))
         latest = self.collect_latest_files(online_branches)["prices"]
         self.delete_price_files_except(latest)
@@ -270,7 +264,7 @@ def select_online_branch(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
     def score(row):
         by_type = _text(row.get("storetype")) in ONLINE_STORE_TYPES
         name = _text(row.get("storename")).lower()
-        by_name = any(keyword in name for keyword in ONLINE_BRANCH_KEYWORDS)
+        by_name = any(keyword.lower() in name for keyword in settings.scraper.online_branch_keywords)
         return 2 * by_type + by_name
 
     candidates = [row for row in rows if score(row) > 0]
@@ -349,7 +343,7 @@ def store_row_to_record(row: Dict[str, Any]) -> Dict[str, Any]:
 
 def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[Dict[str, Any]]:
     """Maps a parsed PriceFull row to our schema, or None if the row is excluded."""
-    if is_private_label(row, chain):
+    if is_private_label(row):
         return None
 
     code = _text(row.get("itemcode"))
@@ -384,10 +378,11 @@ def is_universal_barcode(row: Dict[str, Any], code: str) -> bool:
     return not (len(code) == 13 and code.startswith("2"))
 
 
-def is_private_label(row: Dict[str, Any], chain: str) -> bool:
+def is_private_label(row: Dict[str, Any]) -> bool:
+    # The price files carry no private-label flag; chains brand their own
+    # products with the chain name, in the manufacturer field or the item name.
     text = f"{_first_text(row, MANUFACTURER_FIELDS)} {_first_text(row, NAME_FIELDS)}"
-    markers = PRIVATE_LABEL_MARKERS.get(chain, []) + [GENERIC_PRIVATE_LABEL_MARKER]
-    return any(marker in text for marker in markers)
+    return any(keyword in text for keyword in settings.scraper.private_label_keywords)
 
 
 def _branch_key(chain_id: str, branch_id: str) -> tuple:

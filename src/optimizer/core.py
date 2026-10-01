@@ -2,6 +2,8 @@ import itertools
 import math
 from typing import List, Dict, Any, Optional, Tuple
 
+from src.config import settings
+
 
 def _to_agorot(nis: float) -> float:
     # Money is summed as whole agorot so totals are exact and ties compare equal.
@@ -17,8 +19,10 @@ def optimize_basket(
     items: List[str],
     available_stores: List[str],
     pricing_matrix: Dict[str, Dict[str, float]],
-    delivery_fee: float = 30.0
+    delivery_fee: Optional[float] = None
 ) -> Dict[str, Any]:
+    if delivery_fee is None:
+        delivery_fee = settings.optimizer.default_delivery_fee
     fee = round(delivery_fee * 100)
 
     # An empty basket needs no store and no delivery.

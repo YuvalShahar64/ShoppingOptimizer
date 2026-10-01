@@ -4,8 +4,10 @@ __pycache__/
 *$py.class
 
 # Environments
+# Secrets: .env is never committed; .env.example is the committed template.
 .env
 .env.*
+!.env.example
 .venv/
 venv/
 env/
@@ -34,3 +36,6 @@ Thumbs.db
 # Written to the working directory by il-supermarket-scraper / -parser
 logging.log
 *_cookies.txt
+
+# Pipeline downloads (scraper.output_directory in config.json)
+dumps/
