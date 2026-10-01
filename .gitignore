@@ -30,3 +30,6 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Written to the working directory by il-supermarket-scraper / -parser
+logging.log

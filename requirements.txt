@@ -1,4 +1,7 @@
 pydantic
-motor
+# il-supermarket-parser pins pymongo==4.6.3, and motor 3.6+ requires pymongo>=4.9.
+motor<3.6
 typer
 anthropic
+il-supermarket-scraper
+il-supermarket-parser
