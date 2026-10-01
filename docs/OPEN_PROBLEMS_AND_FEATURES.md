@@ -32,3 +32,7 @@
 ## 8. Search Scalability
 *   *Problem:* The combinatorial search evaluates 2^K - 1 store combinations. This is trivial for K ≤ 8 chains, but infeasible if stores become individual branches (dozens per city) and prices are compared per branch.
 *   *Requirement:* Either keep K small (one branch per chain per city) or replace brute force with an integer-programming or pruned search.
+
+## 9. Expand Chain Coverage
+*   *Current State:* V1 ingests only Shufersal and Rami Levy, the two chains whose dedicated online branch publishes its own price files.
+*   *Future Target:* Once the MVP is fully functional with Shufersal and Rami Levy, the data pipeline needs to be scaled to ingest all other Israeli supermarket chains (Victory, Tiv Taam, Mega, Carrefour, etc.), handling their specific XML edge cases.

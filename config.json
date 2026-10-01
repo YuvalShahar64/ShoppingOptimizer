@@ -1,0 +1,16 @@
+{
+  "scraper": {
+    "target_chains": ["RamiLevy", "Shufersal"],
+    "online_branch_keywords": ["ONLINE", "אינטרנט", "משלוח", "מרלוג"],
+    "private_label_keywords": ["מותג פרטי", "שופרסל", "רמי לוי", "יוחננוף"],
+    "output_directory": "dumps",
+    "price_file_days": 2
+  },
+  "database": {
+    "name": "shopping_optimizer",
+    "server_selection_timeout_ms": 5000
+  },
+  "optimizer": {
+    "default_delivery_fee": 30.0
+  }
+}
