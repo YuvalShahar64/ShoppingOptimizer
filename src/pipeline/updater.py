@@ -3,6 +3,7 @@ import datetime
 import logging
 import os
 import re
+import sys
 import tempfile
 from typing import List, Dict, Any, Optional
 
@@ -10,6 +11,10 @@ from il_supermarket_scarper import ScarpingTask, FileTypesFilters, DumpFolderNam
 from il_supermarket_scarper.utils import _now as now_in_israel
 from il_supermarket_parsers.parser_factory import ParserFactory
 from il_supermarket_parsers.utils.loading_utils import DumpFile, file_name_to_components
+from pydantic import ValidationError
+
+from src.db.models import BranchModel, PriceRecordModel, ProductModel
+from src.db.mongo import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +22,12 @@ logger = logging.getLogger(__name__)
 CHAIN_PACKAGE_NAMES = {
     "RamiLevy": "RAMI_LEVY",
     "Shufersal": "SHUFERSAL",
-    "Yochananof": "YOHANANOF",
+}
+
+# Prefixed to chain-internal item codes so they cannot collide across chains.
+CHAIN_SLUGS = {
+    "RamiLevy": "rami_levy",
+    "Shufersal": "shufersal",
 }
 
 # The price files carry no private-label flag. Chains brand their own products
@@ -25,7 +35,6 @@ CHAIN_PACKAGE_NAMES = {
 PRIVATE_LABEL_MARKERS = {
     "RamiLevy": ["רמי לוי"],
     "Shufersal": ["שופרסל"],
-    "Yochananof": ["יוחננוף"],
 }
 GENERIC_PRIVATE_LABEL_MARKER = "מותג פרטי"
 
@@ -35,6 +44,18 @@ GENERIC_PRIVATE_LABEL_MARKER = "מותג פרטי"
 ONLINE_STORE_TYPES = {"2", "3"}
 ONLINE_BRANCH_KEYWORDS = ["online", "אינטרנט", "משלוח", "מרלוג"]
 
+# Per the price-transparency regulations, ItemType 0 is a chain-internal code.
+# Chains don't apply it consistently (Rami Levy lists produce such as tomatoes as
+# ItemType 1 with code "100"), so weighed items, codes shorter than a GTIN-8 and
+# GS1 restricted-circulation (in-store) EAN-13s starting with "2" count too.
+INTERNAL_ITEM_TYPE = "0"
+MIN_UNIVERSAL_BARCODE_LENGTH = 8
+
+# Chains spell some tags differently: Rami Levy's online branch publishes
+# <ItemNm> and <ManufacturerName> instead of <ItemName> and <ManufactureName>.
+NAME_FIELDS = ["itemname", "itemnm", "manufactureritemdescription"]
+MANUFACTURER_FIELDS = ["manufacturename", "manufacturername"]
+
 # Chain servers keep weeks of history. Only today's and yesterday's price files
 # are fetched, since today's may not be published yet when the job runs.
 PRICE_FILE_DAYS = 2
@@ -43,8 +64,8 @@ PRICE_FILE_DAYS = 2
 class SupermarketDataPipeline:
     def __init__(self, output_dir: Optional[str] = None):
         self.output_dir = output_dir or os.path.join(tempfile.gettempdir(), "supermarket_data")
-        # We are focusing on a subset of chains for V1
-        self.target_chains = ["RamiLevy", "Shufersal", "Yochananof"]
+        # V1 uses only chains whose online branch publishes its own prices.
+        self.target_chains = ["RamiLevy", "Shufersal"]
 
     def download_stores(self) -> List[str]:
         """
@@ -163,8 +184,9 @@ class SupermarketDataPipeline:
         Only files belonging to `online_branches` are parsed; others are skipped.
         Must enforce V1 Architectural Decision: EXCLUDE private labels (מותג פרטי).
         Items with chain-internal codes (ItemType 0, e.g. weighed produce) are
-        kept; the NLP phase matches them by name instead of barcode.
-        Transforms the parsed objects into our Database schema:
+        kept with a chain-prefixed barcode (e.g. "rami_levy_1022788"); the NLP
+        phase matches them by canonical category instead of barcode.
+        Returns one dict per item, carrying both the product and price fields:
         {
             "barcode": str,
             "chain_id": str,
@@ -172,16 +194,20 @@ class SupermarketDataPipeline:
             "price": float,
             "name": str,
             "is_private_label": bool,
+            "is_universal_barcode": bool,
             "date": str (YYYY-MM-DD)
         }
         """
         logger.info("Parsing prices data...")
-        wanted = _branch_keys(online_branches)
+        # Price files may write the store id without padding ("39" for "039");
+        # records take the id from the Stores file so prices join to branches.
+        branch_ids = {_branch_key(b["chain_id"], b["branch_id"]): b["branch_id"] for b in online_branches}
         prices = []
         excluded = 0
         for path in file_paths:
             dump = file_name_to_components(os.path.dirname(path), os.path.basename(path))
-            if _branch_key(dump.extracted_chain_id, dump.extracted_store_number) not in wanted:
+            branch_id = branch_ids.get(_branch_key(dump.extracted_chain_id, dump.extracted_store_number))
+            if branch_id is None:
                 logger.debug("Skipping non-online price file %s", path)
                 continue
             chain = self._chain_for_path(path)
@@ -191,21 +217,29 @@ class SupermarketDataPipeline:
                 if record is None:
                     excluded += 1
                 else:
+                    record["branch_id"] = branch_id
                     prices.append(record)
         logger.info("Parsed %d prices, excluded %d", len(prices), excluded)
         return prices
 
-    def run_pipeline(self) -> Dict[str, Any]:
+    def run_pipeline(self, db: Optional[DatabaseManager] = None, download: bool = True) -> Dict[str, Any]:
         """
-        Orchestrates the download, parse, and (future) database upsert.
+        Orchestrates the download, parse, validation and database upsert.
+        With download=False, the files already in self.output_dir are used.
         """
-        online_branches = self.parse_stores(self.download_stores())
-        price_files = self.download_online_prices(online_branches)
+        if download:
+            online_branches = self.parse_stores(self.download_stores())
+            price_files = self.download_online_prices(online_branches)
+        else:
+            online_branches = self.parse_stores(self.collect_latest_files()["stores"])
+            price_files = self.collect_latest_files(online_branches)["prices"]
         prices = self.parse_and_filter_prices(price_files, online_branches)
 
-        # We will inject the MongoDB upsert logic here in the next phase.
+        branches, products, price_records = to_models(online_branches, prices)
+        written = asyncio.run(_store(db or DatabaseManager(), branches, products, price_records))
+
         logger.info("Pipeline execution complete.")
-        return {"online_branches": online_branches, "prices": prices}
+        return {"online_branches": online_branches, "prices": prices, "written": written}
 
     def _scrape(self, files_types: List[str], file_name_regex: Optional[str] = None) -> None:
         task = ScarpingTask(
@@ -265,6 +299,43 @@ def online_price_file_regex(online_branches: List[Dict[str, Any]], dates: List[d
     return rf"(?i)^PriceFull(?:{'|'.join(alternatives)})"
 
 
+def to_models(branches: List[Dict[str, Any]], prices: List[Dict[str, Any]]) -> tuple:
+    """
+    Validates the parsed dicts through the Pydantic models, splitting each
+    price dict into a product and a price record. Products are de-duplicated
+    by barcode. Invalid rows are logged and skipped rather than failing the run.
+    """
+    branch_models = [BranchModel.model_validate(b) for b in branches]
+    products: Dict[str, ProductModel] = {}
+    price_models = []
+    invalid = 0
+    for record in prices:
+        try:
+            product = ProductModel.model_validate(record)
+            price = PriceRecordModel.model_validate(record)
+        except ValidationError as error:
+            invalid += 1
+            logger.debug("Invalid price row %s: %s", record, error)
+            continue
+        products.setdefault(product.barcode, product)
+        price_models.append(price)
+    if invalid:
+        logger.warning("Skipped %d price rows that failed validation", invalid)
+    return branch_models, list(products.values()), price_models
+
+
+async def _store(db: DatabaseManager, branches, products, prices) -> Dict[str, Any]:
+    try:
+        await db.setup_indexes()
+        return {
+            "branches": await db.bulk_upsert_branches(branches),
+            "products": await db.bulk_upsert_products(products),
+            "prices": await db.bulk_upsert_prices(prices),
+        }
+    finally:
+        db.close()
+
+
 def store_row_to_record(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "chain_id": _text(row.get("chainid")),
@@ -281,27 +352,40 @@ def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[
     if is_private_label(row, chain):
         return None
 
-    barcode = _text(row.get("itemcode"))
+    code = _text(row.get("itemcode"))
+    name = _first_text(row, NAME_FIELDS)
+    is_universal = is_universal_barcode(row, code)
     try:
         price = float(_text(row.get("itemprice")))
     except ValueError:
         return None
-    if not barcode or price <= 0:
+    if not code or not name or price <= 0:
         return None
 
     return {
-        "barcode": barcode,
+        "barcode": code if is_universal else f"{CHAIN_SLUGS[chain]}_{code}",
         "chain_id": _text(row.get("chainid")),
         "branch_id": _text(row.get("storeid")),
         "price": price,
-        "name": _text(row.get("itemname")),
+        "name": name,
         "is_private_label": False,
+        "is_universal_barcode": is_universal,
         "date": date,
     }
 
 
+def is_universal_barcode(row: Dict[str, Any], code: str) -> bool:
+    if _text(row.get("itemtype")) == INTERNAL_ITEM_TYPE:
+        return False
+    if _text(row.get("bisweighted")) == "1":
+        return False
+    if len(code) < MIN_UNIVERSAL_BARCODE_LENGTH:
+        return False
+    return not (len(code) == 13 and code.startswith("2"))
+
+
 def is_private_label(row: Dict[str, Any], chain: str) -> bool:
-    text = f"{_text(row.get('manufacturename'))} {_text(row.get('itemname'))}"
+    text = f"{_first_text(row, MANUFACTURER_FIELDS)} {_first_text(row, NAME_FIELDS)}"
     markers = PRIVATE_LABEL_MARKERS.get(chain, []) + [GENERIC_PRIVATE_LABEL_MARKER]
     return any(marker in text for marker in markers)
 
@@ -329,6 +413,14 @@ def _read_rows(chain: str, path: str) -> List[Dict[str, Any]]:
     return asyncio.run(collect())
 
 
+def _first_text(row: Dict[str, Any], fields: List[str]) -> str:
+    for field in fields:
+        value = _text(row.get(field))
+        if value:
+            return value
+    return ""
+
+
 def _text(value: Any) -> str:
     return "" if value is None else str(value).strip()
 
@@ -336,7 +428,8 @@ def _text(value: Any) -> str:
 if __name__ == "__main__":
     # The scraper uses multiprocessing, which on Windows requires this entry-point guard.
     logging.basicConfig(level=logging.INFO)
-    result = SupermarketDataPipeline().run_pipeline()
+    # --no-download reloads the files already on disk into MongoDB.
+    result = SupermarketDataPipeline().run_pipeline(download="--no-download" not in sys.argv)
     for branch in result["online_branches"]:
         count = sum(
             1 for p in result["prices"]
@@ -344,3 +437,4 @@ if __name__ == "__main__":
         )
         print(f"{branch['chain_name']} | {branch['branch_name']} (branch {branch['branch_id']}): {count} prices")
     print(f"Total prices: {len(result['prices'])}")
+    print(f"Written to MongoDB: {result['written']}")

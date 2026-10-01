@@ -10,7 +10,7 @@
 *   **Scraping:** Utilize the `OpenIsraeliSupermarkets/israeli-supermarket-scarpers` package to bypass supermarket server instability.
 *   **Parsing:** Utilize `OpenIsraeliSupermarkets/israeli-supermarket-parsers` to normalize the messy XMLs into structured objects.
 *   **Storage:** MongoDB. Daily cron jobs will upsert parsed data (Branches, Products, Prices).
-*   **Matching Strategy (V1):** Strict Universal Barcode matching. Store-brand private labels (מותג פרטי) are excluded from the V1 catalog to avoid complex entity resolution out of the gate.
+*   **Matching Strategy (V1):** V1 Hybrid Matching: Packaged goods are matched strictly by Universal Barcode. Weighed/loose items (which use chain-internal codes) are stored with chain-prefixed barcodes to prevent collisions, and will be matched via NLP assigned canonical categories (e.g., canonical_category = 'tomato'). Private labels remain excluded.
 
 ## 3. Application Core
 *   **NLP Parsing Layer:** The raw `--list` input is routed to an LLM (e.g., Claude Haiku or GPT-4o-mini) constrained by a strict JSON schema prompt to convert conversational text into standard product categories.

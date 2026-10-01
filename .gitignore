@@ -33,3 +33,4 @@ Thumbs.db
 
 # Written to the working directory by il-supermarket-scraper / -parser
 logging.log
+*_cookies.txt
