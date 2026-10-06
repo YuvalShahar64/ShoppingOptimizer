@@ -39,3 +39,6 @@ logging.log
 
 # Pipeline downloads (scraper.output_directory in config.json)
 dumps/
+
+# SQLite database (database.path in config.json)
+data/

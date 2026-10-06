@@ -280,3 +280,52 @@ def test_price_records_take_the_branch_id_from_the_stores_file(tmp_path, monkeyp
     prices = SupermarketDataPipeline(output_dir=str(tmp_path)).parse_and_filter_prices([str(path)], [RAMI_ONLINE])
 
     assert [p["branch_id"] for p in prices] == ["039"]
+
+
+def test_run_pipeline_syncs_each_branch_and_removes_stale_prices(tmp_path, monkeypatch):
+    from src.db.database import DatabaseManager
+
+    rami = tmp_path / "RamiLevy"
+    rami.mkdir()
+    (rami / "Stores7290058140886-000-20261001-050500.xml").write_text("")
+    day_rows = {
+        "pricefull7290058140886-039-202610010518.xml": [
+            rami_online_row(itemcode="7290000000017", itemprice="10.00"),
+            rami_online_row(itemcode="7290000000024", itemprice="5.50"),
+            rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", itemprice="4.90"),
+        ],
+        "pricefull7290058140886-039-202610020518.xml": [
+            rami_online_row(itemcode="7290000000017", itemprice="9.90"),
+            rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", itemprice="4.90"),
+            rami_online_row(itemcode="7290000000048", itemprice="7.00"),
+        ],
+    }
+
+    def fake_rows(chain, path):
+        name = os.path.basename(path)
+        if name.startswith("Stores"):
+            return [store_row("001", "תלפיות"), store_row("039", "מרלוג אינטרנט", storetype="2")]
+        return day_rows[name]
+
+    monkeypatch.setattr("src.pipeline.updater._read_rows", fake_rows)
+    monkeypatch.setattr(SupermarketDataPipeline, "_chain_for_path", lambda self, path: "RamiLevy")
+    pipeline = SupermarketDataPipeline(output_dir=str(tmp_path))
+    pipeline.target_chains = ["RamiLevy"]
+
+    with DatabaseManager(tmp_path / "shopping.db") as db:
+        files = list(day_rows)
+        (rami / files[0]).write_text("")
+        first = pipeline.run_pipeline(db=db, download=False)["synced"]["039"]
+        (rami / files[0]).unlink()
+        (rami / files[1]).write_text("")
+        second = pipeline.run_pipeline(db=db, download=False)["synced"]["039"]
+
+        prices = {r["barcode"]: (r["price"], r["date"]) for r in db.conn.execute("SELECT * FROM prices")}
+
+    assert (first.inserted, first.deleted) == (3, 0)
+    assert (second.inserted, second.updated, second.deleted, second.unchanged) == (1, 1, 1, 1)
+    assert prices == {
+        "7290000000017": (9.9, "2026-10-02"),
+        "rami_levy_100": (4.9, "2026-10-01"),
+        "7290000000048": (7.0, "2026-10-02"),
+    }
