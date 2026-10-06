@@ -246,3 +246,51 @@ def test_outdated_database_file_is_rejected(tmp_path):
 
 def test_new_database_records_schema_version(db):
     assert db.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def owner(db, barcode):
+    row = db.conn.execute("SELECT name, name_chain_id FROM products WHERE barcode = ?", (barcode,)).fetchone()
+    return row["name_chain_id"], row["name"]
+
+
+def test_name_is_handed_over_when_the_owner_stops_selling(db):
+    sync(db, RAMI, {"7290004131074": (6.0, "rami spelling"), "7290000000024": 5.5})
+    sync(db, SHUFERSAL, {"7290004131074": (6.2, "shufersal spelling")})
+
+    result = sync(db, RAMI, {"7290000000024": 5.5}, date="2026-10-02")
+
+    assert (result.deleted, result.names_handed_over) == (1, 1)
+    assert owner(db, "7290004131074") == (SHUFERSAL.chain_id, "rami spelling")
+
+
+def test_new_owner_updates_the_name_even_if_its_snapshot_is_unchanged(db):
+    sync(db, RAMI, {"7290004131074": (6.0, "rami spelling"), "7290000000024": 5.5})
+    sync(db, SHUFERSAL, {"7290004131074": (6.2, "shufersal spelling")})
+    sync(db, RAMI, {"7290000000024": 5.5}, date="2026-10-02")
+
+    # Shufersal's file is identical to yesterday's, which would normally be skipped.
+    result = sync(db, SHUFERSAL, {"7290004131074": (6.2, "shufersal spelling")}, date="2026-10-02")
+
+    assert not result.skipped and result.products_written == 1
+    assert owner(db, "7290004131074") == (SHUFERSAL.chain_id, "shufersal spelling")
+
+
+def test_product_nobody_sells_keeps_its_owner(db):
+    sync(db, RAMI, {"7290004131074": (6.0, "rami spelling"), "7290000000024": 5.5})
+
+    result = sync(db, RAMI, {"7290000000024": 5.5}, date="2026-10-02")
+
+    assert result.names_handed_over == 0
+    assert owner(db, "7290004131074") == (RAMI.chain_id, "rami spelling")
+
+
+def test_owner_still_selling_at_another_branch_keeps_the_name(db):
+    rami_other = RAMI.model_copy(update={"branch_id": "040", "branch_name": "סניף נוסף"})
+    sync(db, RAMI, {"7290004131074": (6.0, "rami spelling"), "7290000000024": 5.5})
+    sync(db, rami_other, {"7290004131074": 6.1})
+    sync(db, SHUFERSAL, {"7290004131074": (6.2, "shufersal spelling")})
+
+    result = sync(db, RAMI, {"7290000000024": 5.5}, date="2026-10-02")
+
+    assert result.names_handed_over == 0
+    assert owner(db, "7290004131074")[0] == RAMI.chain_id

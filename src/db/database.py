@@ -34,9 +34,11 @@ CREATE TABLE IF NOT EXISTS branches (
     PRIMARY KEY (chain_id, branch_id)
 );
 
--- name_chain_id: the chain whose listing first created the product. Chains
--- spell a shared barcode's name differently; only this chain's syncs update the
--- product's details, so chains don't overwrite each other's spelling daily.
+-- name_chain_id: the chain that owns the product's details, initially the chain
+-- whose listing created it. Chains spell a shared barcode's name differently;
+-- only the owner's syncs update it, so chains don't overwrite each other's
+-- spelling daily. When the owner stops selling the product, ownership passes to
+-- a chain that still sells it (see _hand_over_names).
 CREATE TABLE IF NOT EXISTS products (
     barcode              TEXT PRIMARY KEY,
     name                 TEXT NOT NULL,
@@ -102,6 +104,7 @@ class SyncResult:
     deleted: int = 0
     unchanged: int = 0
     products_written: int = 0
+    names_handed_over: int = 0
 
 
 class DatabaseManager:
@@ -199,6 +202,8 @@ class DatabaseManager:
             ).rowcount
             result.inserted, result.updated = self._sync_prices(key, snapshot_date)
             result.unchanged = len(prices) - result.inserted - result.updated
+            if result.deleted:
+                result.names_handed_over = self._hand_over_names(branch.chain_id)
             self._record_sync(branch, fingerprint, snapshot_date)
             return result
 
@@ -275,6 +280,30 @@ class DatabaseManager:
             (*key, snapshot_date),
         ).rowcount
         return inserted, written - inserted
+
+    def _hand_over_names(self, chain_id: str) -> int:
+        """
+        Products owned by `chain_id` that it no longer sells (at any branch) but
+        another chain does are handed to that chain, so a name always comes from
+        a chain that sells the product. Products nobody sells keep their owner.
+        """
+        new_owners = self.conn.execute(
+            """
+            UPDATE products
+            SET name_chain_id = (SELECT MIN(p.chain_id) FROM prices p WHERE p.barcode = products.barcode)
+            WHERE name_chain_id = :chain
+              AND NOT EXISTS (SELECT 1 FROM prices p WHERE p.barcode = products.barcode AND p.chain_id = :chain)
+              AND EXISTS (SELECT 1 FROM prices p WHERE p.barcode = products.barcode)
+            RETURNING name_chain_id
+            """,
+            {"chain": chain_id},
+        ).fetchall()
+        # The new owner's next snapshot may be identical to its last one; clearing
+        # its fingerprint stops that sync from being skipped, so the name updates
+        # to the new owner's spelling on its next run.
+        for chain in {row[0] for row in new_owners}:
+            self.conn.execute("UPDATE branch_syncs SET fingerprint = '' WHERE chain_id = ?", (chain,))
+        return len(new_owners)
 
     def _record_sync(self, branch: BranchModel, fingerprint: str, snapshot_date: str) -> None:
         self.conn.execute(

@@ -36,7 +36,7 @@ Data is stored in SQLite, a single file at `data/shopping.db` (`database.path` i
 Tables:
 
 - `branches`: one online branch per chain.
-- `products`: keyed by barcode; chain-internal codes are prefixed (e.g. `rami_levy_100`). Chains spell a shared product's name differently, so the chain that first lists a product owns its name (`name_chain_id`) and only that chain's syncs update it. `canonical_category` is kept across syncs.
+- `products`: keyed by barcode; chain-internal codes are prefixed (e.g. `rami_levy_100`). Chains spell a shared product's name differently, so the chain that first lists a product owns its name (`name_chain_id`) and only that chain's syncs update it. When the owner stops selling the product, ownership passes to a chain that still sells it, so the name always comes from a current seller. `canonical_category` is kept across syncs.
 - `prices`: the current price per product per branch; `date` is the snapshot date on which that price took effect.
 - `branch_syncs`: per branch, the latest snapshot date (how fresh its prices are) and a fingerprint of its content.
 
