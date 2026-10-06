@@ -2,7 +2,7 @@
 
 A CLI that takes a free-text grocery list and outputs the cheapest way to split the basket across Israeli supermarket chains as JSON.
 
-> **Status: early scaffold.** The optimization algorithm works and is tested against mock prices. The data pipeline downloads the online branches' prices for Rami Levy and Shufersal and upserts them into MongoDB. The CLI parses its arguments but is not yet wired to the optimizer, and there is no NLP layer yet.
+> **Status: early scaffold.** The optimization algorithm works and is tested against mock prices. The data pipeline downloads the online branches' prices for Rami Levy and Shufersal and syncs them into a local SQLite database. The CLI parses its arguments but is not yet wired to the optimizer, and there is no NLP layer yet.
 
 ## Setup
 
@@ -18,8 +18,8 @@ copy .env.example .env         # Windows; `cp` on macOS / Linux
 
 ## Configuration
 
-- **`config.json`** holds the tunable settings: target chains, online-branch and private-label keywords, the download folder, how many days of price files to fetch, the database name, and the default delivery fee. It is loaded and validated at startup by `src/config.py` (`from src.config import settings`); an unknown or misspelled key is an error.
-- **`.env`** holds secrets and machine-specific values (`MONGODB_URI`, `ANTHROPIC_API_KEY`). It is git-ignored; `.env.example` is the committed template. Variables already set in your environment take precedence over `.env`.
+- **`config.json`** holds the tunable settings: target chains, online-branch and private-label keywords, the download folder, how many days of price files to fetch, the database file and its sync safety threshold, and the default delivery fee. It is loaded and validated at startup by `src/config.py` (`from src.config import settings`); an unknown or misspelled key is an error.
+- **`.env`** holds secrets (`ANTHROPIC_API_KEY`). It is git-ignored; `.env.example` is the committed template. Variables already set in your environment take precedence over `.env`.
 
 ## Usage
 
@@ -29,18 +29,20 @@ python src/cli/main.py --list "milk, eggs, bread"
 
 Currently this echoes the list to stderr and exits. stdout is reserved for the future JSON result.
 
-## MongoDB
+## Database
 
-The pipeline connects to `MONGODB_URI` from `.env` (default in `.env.example`: `mongodb://localhost:27017`), database `shopping_optimizer`. To run one locally, with the mongo-express web UI, use Docker Compose:
+Data is stored in SQLite, a single file at `data/shopping.db` (`database.path` in `config.json`, git-ignored). It uses Python's built-in `sqlite3`, so there is no server, no Docker and no network port. To browse it, open the file in a viewer such as [DB Browser for SQLite](https://sqlitebrowser.org/) or the VS Code SQLite extension.
 
-```bash
-docker compose up -d      # MongoDB on localhost:27017, mongo-express on http://localhost:8081
-docker compose stop       # stop both; data is kept in the shopping-mongo-data volume
-```
+Tables:
 
-Both ports are bound to `127.0.0.1` only. MongoDB has no password, and mongo-express's login prompt is off, which is only safe because neither is reachable from other machines.
+- `branches`: one online branch per chain.
+- `products`: keyed by barcode; chain-internal codes are prefixed (e.g. `rami_levy_100`). Chains spell a shared product's name differently, so the chain that first lists a product owns its name (`name_chain_id`) and only that chain's syncs update it. When the owner stops selling the product, ownership passes to a chain that still sells it, so the name always comes from a current seller. `canonical_category` is kept across syncs.
+- `prices`: the current price per product per branch; `date` is the snapshot date on which that price took effect.
+- `branch_syncs`: per branch, the latest snapshot date (how fresh its prices are) and a fingerprint of its content.
 
-Collections: `branches` (one online branch per chain), `products` (keyed by barcode; chain-internal codes are prefixed, e.g. `rami_levy_100`), and `prices` (latest price per product per branch).
+Each branch's `PriceFull` file is a complete snapshot, so the pipeline syncs one branch at a time in a single transaction: an identical snapshot is skipped, otherwise only new, changed and removed prices are written, and prices missing from the snapshot are deleted. A snapshot smaller than `min_snapshot_ratio` (default 50%) of what is stored is refused, so a broken download can't wipe a branch.
+
+The database holds only data derived from the chains' files. If the schema changes, the pipeline stops with a `SchemaVersionError`; delete `data/shopping.db` and re-run it.
 
 ## Data pipeline
 
@@ -48,7 +50,7 @@ Collections: `branches` (one online branch per chain), `products` (keyed by barc
 python -m src.pipeline.updater
 ```
 
-Downloads the `Stores` files for the V1 chains (via [il-supermarket-scraper](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-scarpers)), picks each chain's single online branch (StoreType 2/3, or an online keyword in the branch name), then downloads only those branches' `PriceFull` files from today or yesterday into `dumps/`. It parses them (via [il-supermarket-parser](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-parsers)), drops private labels, validates the records with Pydantic, upserts them into MongoDB, and deletes superseded price files. `python -m src.pipeline.updater --no-download` reloads the files already on disk. `python tests/test_db_queries.py` prints a sample branch, product and price. A run takes about a minute and keeps ~30 MB on disk. Some chain sites are only reachable from Israel.
+Downloads the `Stores` files for the V1 chains (via [il-supermarket-scraper](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-scarpers)), picks each chain's single online branch (StoreType 2/3, or an online keyword in the branch name), then downloads only those branches' `PriceFull` files from today or yesterday into `dumps/`. It parses them (via [il-supermarket-parser](https://github.com/OpenIsraeliSupermarkets/israeli-supermarket-parsers)), drops private labels, validates the records with Pydantic, syncs each branch into the database, and deletes superseded price files. `python -m src.pipeline.updater --no-download` re-syncs the files already on disk. `python tests/test_db_queries.py` prints a sample branch, product, price and sync record. A run takes about a minute and keeps ~30 MB on disk. Some chain sites are only reachable from Israel.
 
 ## Tests
 
@@ -87,7 +89,7 @@ docs/            Architecture decisions and open problems
 src/cli/         Typer entry point
 src/optimizer/   Basket-split algorithm
 src/nlp/         (planned) LLM parsing of free-text lists into products
-src/db/          Pydantic models and MongoDB upserts
+src/db/          Pydantic models and SQLite storage / per-branch sync
 src/pipeline/    Download, parse and load of chain price files
 tests/           pytest suite
 ```

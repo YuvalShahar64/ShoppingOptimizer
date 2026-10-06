@@ -34,15 +34,27 @@ class ScraperSettings(BaseModel):
     @property
     def output_path(self) -> Path:
         """output_directory, resolved against the project root when relative."""
-        path = Path(self.output_directory)
-        return path if path.is_absolute() else PROJECT_ROOT / path
+        return _resolve(self.output_directory)
 
 
 class DatabaseSettings(BaseModel):
     model_config = _SECTION
 
-    name: str
-    server_selection_timeout_ms: int = Field(gt=0)
+    # SQLite database file.
+    path: str
+    # A branch snapshot smaller than this fraction of the prices already stored
+    # for the branch is refused, so a broken download can't wipe the branch.
+    min_snapshot_ratio: float = Field(gt=0, le=1)
+
+    @property
+    def db_path(self) -> Path:
+        """path, resolved against the project root when relative."""
+        return _resolve(self.path)
+
+
+def _resolve(path: str) -> Path:
+    resolved = Path(path)
+    return resolved if resolved.is_absolute() else PROJECT_ROOT / resolved
 
 
 class OptimizerSettings(BaseModel):

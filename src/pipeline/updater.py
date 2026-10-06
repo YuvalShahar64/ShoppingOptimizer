@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
-from src.db.mongo import DatabaseManager
+from src.db.database import DatabaseManager, SnapshotTooSmallError
 
 logger = logging.getLogger(__name__)
 
@@ -218,8 +218,11 @@ class SupermarketDataPipeline:
 
     def run_pipeline(self, db: Optional[DatabaseManager] = None, download: bool = True) -> Dict[str, Any]:
         """
-        Orchestrates the download, parse, validation and database upsert.
+        Orchestrates the download, parse, validation and database sync.
         With download=False, the files already in self.output_dir are used.
+        Price files are synced one branch at a time, so memory use is bounded
+        by one file. Returns the online branches and, per branch id, its
+        SyncResult or the error that stopped its sync.
         """
         if download:
             online_branches = self.parse_stores(self.download_stores())
@@ -227,13 +230,33 @@ class SupermarketDataPipeline:
         else:
             online_branches = self.parse_stores(self.collect_latest_files()["stores"])
             price_files = self.collect_latest_files(online_branches)["prices"]
-        prices = self.parse_and_filter_prices(price_files, online_branches)
 
-        branches, products, price_records = to_models(online_branches, prices)
-        written = asyncio.run(_store(db or DatabaseManager(), branches, products, price_records))
+        branches = {
+            _branch_key(b["chain_id"], b["branch_id"]): BranchModel.model_validate(b) for b in online_branches
+        }
+        owns_db = db is None
+        db = db or DatabaseManager()
+        synced: Dict[str, Any] = {}
+        try:
+            db.upsert_branches(list(branches.values()))
+            for path in price_files:
+                dump = file_name_to_components(os.path.dirname(path), os.path.basename(path))
+                branch = branches[_branch_key(dump.extracted_chain_id, dump.extracted_store_number)]
+                _, products, prices = to_models([], self.parse_and_filter_prices([path], online_branches))
+                try:
+                    synced[branch.branch_id] = db.sync_branch(
+                        branch, products, prices, dump.extracted_date.strftime("%Y-%m-%d")
+                    )
+                except SnapshotTooSmallError as error:
+                    logger.error("Not syncing %s: %s", path, error)
+                    synced[branch.branch_id] = error
+                logger.info("%s: %s", branch.branch_name, synced[branch.branch_id])
+        finally:
+            if owns_db:
+                db.close()
 
         logger.info("Pipeline execution complete.")
-        return {"online_branches": online_branches, "prices": prices, "written": written}
+        return {"online_branches": online_branches, "synced": synced}
 
     def _scrape(self, files_types: List[str], file_name_regex: Optional[str] = None) -> None:
         task = ScarpingTask(
@@ -316,18 +339,6 @@ def to_models(branches: List[Dict[str, Any]], prices: List[Dict[str, Any]]) -> t
     if invalid:
         logger.warning("Skipped %d price rows that failed validation", invalid)
     return branch_models, list(products.values()), price_models
-
-
-async def _store(db: DatabaseManager, branches, products, prices) -> Dict[str, Any]:
-    try:
-        await db.setup_indexes()
-        return {
-            "branches": await db.bulk_upsert_branches(branches),
-            "products": await db.bulk_upsert_products(products),
-            "prices": await db.bulk_upsert_prices(prices),
-        }
-    finally:
-        db.close()
 
 
 def store_row_to_record(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -423,13 +434,8 @@ def _text(value: Any) -> str:
 if __name__ == "__main__":
     # The scraper uses multiprocessing, which on Windows requires this entry-point guard.
     logging.basicConfig(level=logging.INFO)
-    # --no-download reloads the files already on disk into MongoDB.
+    # --no-download re-syncs the files already on disk into the database.
     result = SupermarketDataPipeline().run_pipeline(download="--no-download" not in sys.argv)
     for branch in result["online_branches"]:
-        count = sum(
-            1 for p in result["prices"]
-            if _branch_key(p["chain_id"], p["branch_id"]) == _branch_key(branch["chain_id"], branch["branch_id"])
-        )
-        print(f"{branch['chain_name']} | {branch['branch_name']} (branch {branch['branch_id']}): {count} prices")
-    print(f"Total prices: {len(result['prices'])}")
-    print(f"Written to MongoDB: {result['written']}")
+        outcome = result["synced"].get(branch["branch_id"], "no price file")
+        print(f"{branch['chain_name']} | {branch['branch_name']} (branch {branch['branch_id']}): {outcome}")

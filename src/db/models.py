@@ -16,7 +16,7 @@ class BranchModel(BaseModel):
 
 
 class ProductModel(BaseModel):
-    """Stored with `barcode` as the Mongo `_id`."""
+    """Stored in the products table, keyed by `barcode`."""
     model_config = _STRICT
 
     barcode: str = Field(min_length=1)

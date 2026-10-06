@@ -1,0 +1,353 @@
+"""
+SQLite storage for branches, products and prices.
+
+Each branch's PriceFull file is a complete snapshot of what the branch sells,
+so prices are synced one branch at a time: the snapshot is diffed against the
+stored rows and only the differences are written, in a single transaction.
+Prices missing from the snapshot are deleted. An identical snapshot is skipped.
+"""
+import datetime
+import hashlib
+import logging
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, List, Optional, Union
+
+from src.config import settings
+from src.db.models import BranchModel, PriceRecordModel, ProductModel
+
+logger = logging.getLogger(__name__)
+
+# Bumped whenever SCHEMA changes incompatibly. The database holds only data
+# derived from the chains' files, so an outdated file is rebuilt, not migrated.
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS branches (
+    chain_id         TEXT NOT NULL,
+    branch_id        TEXT NOT NULL,
+    chain_name       TEXT NOT NULL,
+    branch_name      TEXT NOT NULL,
+    delivery_enabled INTEGER NOT NULL CHECK (delivery_enabled IN (0, 1)),
+    PRIMARY KEY (chain_id, branch_id)
+);
+
+-- name_chain_id: the chain that owns the product's details, initially the chain
+-- whose listing created it. Chains spell a shared barcode's name differently;
+-- only the owner's syncs update it, so chains don't overwrite each other's
+-- spelling daily. When the owner stops selling the product, ownership passes to
+-- a chain that still sells it (see _hand_over_names).
+CREATE TABLE IF NOT EXISTS products (
+    barcode              TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    name_chain_id        TEXT NOT NULL,
+    canonical_category   TEXT NOT NULL DEFAULT '',
+    is_private_label     INTEGER NOT NULL CHECK (is_private_label IN (0, 1)),
+    is_universal_barcode INTEGER NOT NULL CHECK (is_universal_barcode IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_products_category ON products (canonical_category);
+
+-- date: the snapshot date on which this price took effect. Unchanged prices
+-- keep their date, so a daily sync only rewrites rows whose price changed.
+CREATE TABLE IF NOT EXISTS prices (
+    barcode   TEXT NOT NULL REFERENCES products (barcode),
+    chain_id  TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    price     REAL NOT NULL CHECK (price > 0),
+    date      TEXT NOT NULL,
+    PRIMARY KEY (barcode, chain_id, branch_id),
+    FOREIGN KEY (chain_id, branch_id) REFERENCES branches (chain_id, branch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_prices_branch ON prices (chain_id, branch_id);
+
+-- The last snapshot synced per branch: its fingerprint lets an identical
+-- snapshot be skipped, and snapshot_date says how fresh the branch's prices are.
+CREATE TABLE IF NOT EXISTS branch_syncs (
+    chain_id      TEXT NOT NULL,
+    branch_id     TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL,
+    snapshot_date TEXT NOT NULL,
+    synced_at     TEXT NOT NULL,
+    PRIMARY KEY (chain_id, branch_id),
+    FOREIGN KEY (chain_id, branch_id) REFERENCES branches (chain_id, branch_id)
+);
+"""
+
+# Per-connection scratch table holding the snapshot being synced. TEMP tables
+# live outside the database file, so filling it costs no disk writes.
+SNAPSHOT_TABLE = """
+CREATE TEMP TABLE IF NOT EXISTS snapshot (
+    barcode              TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    is_private_label     INTEGER NOT NULL,
+    is_universal_barcode INTEGER NOT NULL,
+    price                REAL NOT NULL
+)
+"""
+
+
+class SchemaVersionError(Exception):
+    """The database file was created by an incompatible version of the schema."""
+
+
+class SnapshotTooSmallError(Exception):
+    """The snapshot would delete too much of a branch's stored prices."""
+
+
+@dataclass
+class SyncResult:
+    skipped: bool = False
+    inserted: int = 0
+    updated: int = 0
+    deleted: int = 0
+    unchanged: int = 0
+    products_written: int = 0
+    names_handed_over: int = 0
+
+
+class DatabaseManager:
+    def __init__(self, path: Optional[Union[str, Path]] = None, min_snapshot_ratio: Optional[float] = None):
+        self.path = Path(path) if path else settings.database.db_path
+        self.min_snapshot_ratio = (
+            settings.database.min_snapshot_ratio if min_snapshot_ratio is None else min_snapshot_ratio
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: transactions are opened explicitly in _transaction().
+        self.conn = sqlite3.connect(self.path, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA temp_store = MEMORY")
+        self._ensure_schema()
+        self.conn.execute(SNAPSHOT_TABLE)
+
+    def _ensure_schema(self) -> None:
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        is_empty = not self.conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        if is_empty:
+            self.conn.executescript(SCHEMA)
+            self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version != SCHEMA_VERSION:
+            self.conn.close()
+            raise SchemaVersionError(
+                f"{self.path} has schema version {version}, expected {SCHEMA_VERSION}. "
+                "It only holds data derived from the chains' files: delete it and re-run the pipeline."
+            )
+
+    def __enter__(self) -> "DatabaseManager":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def upsert_branches(self, branches: List[BranchModel]) -> None:
+        with self._transaction():
+            for branch in branches:
+                self._upsert_branch(branch)
+
+    def sync_branch(
+        self,
+        branch: BranchModel,
+        products: List[ProductModel],
+        prices: List[PriceRecordModel],
+        snapshot_date: str,
+    ) -> SyncResult:
+        """
+        Makes the stored prices of `branch` match the snapshot `prices`, writing
+        only what changed. `products` must cover every barcode in `prices`.
+        Raises SnapshotTooSmallError, without writing, when the snapshot is much
+        smaller than what is stored.
+        """
+        key = (branch.chain_id, branch.branch_id)
+        foreign = [p for p in prices if (p.chain_id, p.branch_id) != key]
+        if foreign:
+            raise ValueError(f"{len(foreign)} price records are not for branch {key}")
+        missing = {p.barcode for p in prices} - {p.barcode for p in products}
+        if missing:
+            raise ValueError(f"{len(missing)} price records have no product, e.g. {sorted(missing)[:3]}")
+        # A file may list a barcode twice; the last listing wins.
+        prices = list({p.barcode: p for p in prices}.values())
+        fingerprint = snapshot_fingerprint(products, prices)
+
+        with self._transaction():
+            self._upsert_branch(branch)
+
+            stored = self.conn.execute(
+                "SELECT fingerprint FROM branch_syncs WHERE chain_id = ? AND branch_id = ?", key
+            ).fetchone()
+            if stored and stored["fingerprint"] == fingerprint:
+                self._record_sync(branch, fingerprint, snapshot_date)
+                return SyncResult(skipped=True, unchanged=len(prices))
+
+            stored_count = self.conn.execute(
+                "SELECT COUNT(*) FROM prices WHERE chain_id = ? AND branch_id = ?", key
+            ).fetchone()[0]
+            if stored_count and len(prices) < self.min_snapshot_ratio * stored_count:
+                raise SnapshotTooSmallError(
+                    f"{branch.branch_name}: snapshot has {len(prices)} prices, "
+                    f"{stored_count} stored (min ratio {self.min_snapshot_ratio})"
+                )
+
+            self._load_snapshot(products, prices)
+            result = SyncResult()
+            result.products_written = self._sync_products(branch.chain_id)
+            result.deleted = self.conn.execute(
+                "DELETE FROM prices WHERE chain_id = ? AND branch_id = ? "
+                "AND barcode NOT IN (SELECT barcode FROM snapshot)",
+                key,
+            ).rowcount
+            result.inserted, result.updated = self._sync_prices(key, snapshot_date)
+            result.unchanged = len(prices) - result.inserted - result.updated
+            if result.deleted:
+                result.names_handed_over = self._hand_over_names(branch.chain_id)
+            self._record_sync(branch, fingerprint, snapshot_date)
+            return result
+
+    def _upsert_branch(self, branch: BranchModel) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO branches (chain_id, branch_id, chain_name, branch_name, delivery_enabled)
+            VALUES (:chain_id, :branch_id, :chain_name, :branch_name, :delivery_enabled)
+            ON CONFLICT (chain_id, branch_id) DO UPDATE SET
+                chain_name = excluded.chain_name,
+                branch_name = excluded.branch_name,
+                delivery_enabled = excluded.delivery_enabled
+            """,
+            branch.model_dump(),
+        )
+
+    def _load_snapshot(self, products: List[ProductModel], prices: List[PriceRecordModel]) -> None:
+        by_barcode = {p.barcode: p for p in products}
+        self.conn.execute("DELETE FROM temp.snapshot")
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO temp.snapshot VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    p.barcode,
+                    by_barcode[p.barcode].name,
+                    int(by_barcode[p.barcode].is_private_label),
+                    int(by_barcode[p.barcode].is_universal_barcode),
+                    p.price,
+                )
+                for p in prices
+            ],
+        )
+
+    def _sync_products(self, chain_id: str) -> int:
+        # New products are owned by this chain. Existing ones are updated only by
+        # their owning chain, and only when something changed. canonical_category
+        # is never updated, so categories assigned later (by the NLP phase) survive.
+        return self.conn.execute(
+            """
+            INSERT INTO products (barcode, name, name_chain_id, is_private_label, is_universal_barcode)
+            SELECT barcode, name, ?, is_private_label, is_universal_barcode FROM temp.snapshot WHERE true
+            ON CONFLICT (barcode) DO UPDATE SET
+                name = excluded.name,
+                is_private_label = excluded.is_private_label,
+                is_universal_barcode = excluded.is_universal_barcode
+            WHERE products.name_chain_id = excluded.name_chain_id
+              AND (products.name IS NOT excluded.name
+                   OR products.is_private_label IS NOT excluded.is_private_label
+                   OR products.is_universal_barcode IS NOT excluded.is_universal_barcode)
+            """,
+            (chain_id,),
+        ).rowcount
+
+    def _sync_prices(self, key: tuple, snapshot_date: str) -> tuple:
+        inserted = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM temp.snapshot s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM prices p
+                WHERE p.barcode = s.barcode AND p.chain_id = ? AND p.branch_id = ?
+            )
+            """,
+            key,
+        ).fetchone()[0]
+        written = self.conn.execute(
+            """
+            INSERT INTO prices (barcode, chain_id, branch_id, price, date)
+            SELECT barcode, ?, ?, price, ? FROM temp.snapshot WHERE true
+            ON CONFLICT (barcode, chain_id, branch_id) DO UPDATE SET
+                price = excluded.price,
+                date = excluded.date
+            WHERE prices.price != excluded.price
+            """,
+            (*key, snapshot_date),
+        ).rowcount
+        return inserted, written - inserted
+
+    def _hand_over_names(self, chain_id: str) -> int:
+        """
+        Products owned by `chain_id` that it no longer sells (at any branch) but
+        another chain does are handed to that chain, so a name always comes from
+        a chain that sells the product. Products nobody sells keep their owner.
+        """
+        new_owners = self.conn.execute(
+            """
+            UPDATE products
+            SET name_chain_id = (SELECT MIN(p.chain_id) FROM prices p WHERE p.barcode = products.barcode)
+            WHERE name_chain_id = :chain
+              AND NOT EXISTS (SELECT 1 FROM prices p WHERE p.barcode = products.barcode AND p.chain_id = :chain)
+              AND EXISTS (SELECT 1 FROM prices p WHERE p.barcode = products.barcode)
+            RETURNING name_chain_id
+            """,
+            {"chain": chain_id},
+        ).fetchall()
+        # The new owner's next snapshot may be identical to its last one; clearing
+        # its fingerprint stops that sync from being skipped, so the name updates
+        # to the new owner's spelling on its next run.
+        for chain in {row[0] for row in new_owners}:
+            self.conn.execute("UPDATE branch_syncs SET fingerprint = '' WHERE chain_id = ?", (chain,))
+        return len(new_owners)
+
+    def _record_sync(self, branch: BranchModel, fingerprint: str, snapshot_date: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO branch_syncs (chain_id, branch_id, fingerprint, snapshot_date, synced_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (chain_id, branch_id) DO UPDATE SET
+                fingerprint = excluded.fingerprint,
+                snapshot_date = excluded.snapshot_date,
+                synced_at = excluded.synced_at
+            """,
+            (
+                branch.chain_id,
+                branch.branch_id,
+                fingerprint,
+                snapshot_date,
+                datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        # IMMEDIATE takes the write lock up front, so a concurrent run waits
+        # instead of failing halfway through a sync.
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+
+
+def snapshot_fingerprint(products: List[ProductModel], prices: List[PriceRecordModel]) -> str:
+    """Hash of the snapshot's content, independent of row order."""
+    by_barcode = {p.barcode: p for p in products}
+    lines = sorted(
+        "\t".join([
+            p.barcode,
+            f"{p.price:.2f}",
+            by_barcode[p.barcode].name,
+            str(int(by_barcode[p.barcode].is_private_label)),
+            str(int(by_barcode[p.barcode].is_universal_barcode)),
+        ])
+        for p in prices
+    )
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
