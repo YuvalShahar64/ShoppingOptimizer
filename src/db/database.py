@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Bumped whenever SCHEMA changes incompatibly. The database holds only data
 # derived from the chains' files, so an outdated file is rebuilt, not migrated.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS branches (
@@ -43,7 +43,11 @@ CREATE TABLE IF NOT EXISTS products (
     barcode              TEXT PRIMARY KEY,
     name                 TEXT NOT NULL,
     name_chain_id        TEXT NOT NULL,
+    manufacturer         TEXT NOT NULL,
+    -- canonical_category and brand are assigned by the NLP phase and never
+    -- touched by syncs.
     canonical_category   TEXT NOT NULL DEFAULT '',
+    brand                TEXT NOT NULL DEFAULT '',
     is_private_label     INTEGER NOT NULL CHECK (is_private_label IN (0, 1)),
     is_universal_barcode INTEGER NOT NULL CHECK (is_universal_barcode IN (0, 1)),
     is_weighted          INTEGER NOT NULL CHECK (is_weighted IN (0, 1)),
@@ -51,6 +55,7 @@ CREATE TABLE IF NOT EXISTS products (
     pack_size            REAL CHECK (pack_size > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_products_category ON products (canonical_category);
+CREATE INDEX IF NOT EXISTS idx_products_brand ON products (brand);
 
 -- date: the snapshot date on which this price took effect. Unchanged prices
 -- keep their date, so a daily sync only rewrites rows whose price changed.
@@ -81,9 +86,9 @@ CREATE TABLE IF NOT EXISTS branch_syncs (
 # Per-connection scratch table holding the snapshot being synced. TEMP tables
 # live outside the database file, so filling it costs no disk writes.
 # The product columns a chain's listing describes (everything but barcode,
-# ownership and canonical_category). The snapshot table, the product update
+# ownership and the NLP-assigned canonical_category and brand). The snapshot table, the product update
 # and the fingerprint are all built from this list.
-PRODUCT_DETAILS = ["name", "is_private_label", "is_universal_barcode", "is_weighted", "unit", "pack_size"]
+PRODUCT_DETAILS = ["name", "manufacturer", "is_private_label", "is_universal_barcode", "is_weighted", "unit", "pack_size"]
 
 SNAPSHOT_TABLE = f"""
 CREATE TEMP TABLE IF NOT EXISTS snapshot (

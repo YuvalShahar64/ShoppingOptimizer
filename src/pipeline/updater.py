@@ -177,7 +177,9 @@ class SupermarketDataPipeline:
         """
         Uses il-supermarket-parser to parse the 'PricesFull' XMLs.
         Only files belonging to `online_branches` are parsed; others are skipped.
-        Must enforce V1 Architectural Decision: EXCLUDE private labels (מותג פרטי).
+        Store brands (מותג פרטי) are kept and marked with is_private_label: a
+        shopper asking for "milk" accepts any brand, so they compete like any
+        other product unless the shopper names a specific brand.
         Items with chain-internal codes (ItemType 0, e.g. weighed produce) are
         kept with a chain-prefixed barcode (e.g. "rami_levy_1022788"); the NLP
         phase matches them by canonical category instead of barcode.
@@ -188,8 +190,12 @@ class SupermarketDataPipeline:
             "branch_id": str,
             "price": float,
             "name": str,
+            "manufacturer": str,
             "is_private_label": bool,
             "is_universal_barcode": bool,
+            "is_weighted": bool,
+            "unit": str,
+            "pack_size": float | None,
             "date": str (YYYY-MM-DD)
         }
         """
@@ -354,10 +360,7 @@ def store_row_to_record(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[Dict[str, Any]]:
-    """Maps a parsed PriceFull row to our schema, or None if the row is excluded."""
-    if is_private_label(row):
-        return None
-
+    """Maps a parsed PriceFull row to our schema, or None if the row is unusable."""
     code = _text(row.get("itemcode"))
     name = _first_text(row, NAME_FIELDS)
     is_universal = is_universal_barcode(row, code)
@@ -374,7 +377,8 @@ def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[
         "branch_id": _text(row.get("storeid")),
         "price": price,
         "name": name,
-        "is_private_label": False,
+        "manufacturer": _first_text(row, MANUFACTURER_FIELDS),
+        "is_private_label": is_private_label(row),
         "is_universal_barcode": is_universal,
         **pack_details(row),
         "date": date,

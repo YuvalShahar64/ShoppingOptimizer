@@ -6,8 +6,8 @@
 *   *Future Target:* Generate direct deep-links to prepopulated supermarket carts, or use browser automation (like Playwright) to actively inject the basket into the user's logged-in supermarket accounts.
 
 ## 2. Private Label Resolution
-*   *Problem:* Excluding private labels drops a massive vector for cost-saving (e.g., Rami Levy pasta is cheaper than Osem). However, private labels do not share barcodes. 
-*   *Requirement:* We will eventually need a vector database or an LLM-based entity-matching pipeline to confidently equate "Shufersal 3% Milk" with "Tara 3% Milk".
+*   *Status:* Planned. Store brands are now stored and marked (`is_private_label`) instead of excluded, and compete as normal candidates unless the shopper names another brand. Because they don't share barcodes, they are matched across chains through the NLP-assigned `canonical_category` (see ARCHITECTURE_DECISIONS.md, section 5).
+*   *Remaining risk:* Matching quality depends on categorization: a store brand assigned the wrong category is compared against the wrong products. Store brands whose name doesn't mention the chain aren't recognized as store brands; that only affects the "brand" filter, not their price competition.
 
 ## 3. Delivery Polygon Accuracy
 *   *Problem:* City-level matching will yield false positives (e.g., a branch might deliver to North Tel Aviv but not Jaffa). 

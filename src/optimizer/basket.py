@@ -7,9 +7,12 @@ written the way it's bought online:
 - packaged: a pack size and a number of packs, e.g. milk 1 L x 2.
 - counted:  a number of packages of an item sold per package, e.g. eggs
             (a carton of 12) x 2. The package size is part of which item it is.
+
+Every line may name a brand. Without one, any brand serves the line, including
+the chains' own store brands; with one, only that brand does.
 """
 import math
-from typing import Annotated, Literal, Tuple, Union
+from typing import Annotated, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -24,6 +27,7 @@ class WeighedLine(BaseModel):
 
     kind: Literal["weighed"] = "weighed"
     item: str = Field(min_length=1)
+    brand: Optional[str] = Field(default=None, min_length=1)
     kg: float = Field(gt=0)
 
     @field_validator("kg")
@@ -45,6 +49,7 @@ class PackagedLine(BaseModel):
 
     kind: Literal["packaged"] = "packaged"
     item: str = Field(min_length=1)
+    brand: Optional[str] = Field(default=None, min_length=1)
     pack_size: float = Field(gt=0)
     unit: str
     count: int = Field(ge=1)
@@ -71,6 +76,7 @@ class CountedLine(BaseModel):
 
     kind: Literal["counted"] = "counted"
     item: str = Field(min_length=1)
+    brand: Optional[str] = Field(default=None, min_length=1)
     count: int = Field(ge=1)
 
 

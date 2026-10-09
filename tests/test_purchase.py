@@ -186,3 +186,10 @@ def test_counted_line_accepts_unsized_packages_but_not_weighed_items():
 
 def test_no_offers_cannot_be_served():
     assert plan_purchase(CountedLine(item="x", count=1), []) is None
+
+
+def test_lines_name_a_brand_only_when_given():
+    assert WeighedLine(item="tomato", kg=1).brand is None
+    assert PackagedLine(item="milk", pack_size=1, unit="ליטר", count=1, brand="תנובה").brand == "תנובה"
+    with pytest.raises(ValidationError):
+        CountedLine(item="eggs", count=1, brand="")

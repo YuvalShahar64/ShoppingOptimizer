@@ -60,6 +60,7 @@ def test_price_row_maps_to_schema():
         "branch_id": "001",
         "price": 12.5,
         "name": "רביעיית פחיות שוופס",
+        "manufacturer": "יפאורה",
         "is_private_label": False,
         "is_universal_barcode": True,
         "is_weighted": False,
@@ -69,22 +70,24 @@ def test_price_row_maps_to_schema():
     }
 
 
-def test_private_label_by_manufacturer_is_excluded():
+def test_store_brand_by_manufacturer_is_kept_and_marked():
     row = price_row(itemname="אפונה 1 ק\"ג", manufacturename="רמי לוי")
 
+    record = price_row_to_record(row, "RamiLevy", "2026-10-01")
+
     assert is_private_label(row)
-    assert price_row_to_record(row, "RamiLevy", "2026-10-01") is None
+    assert (record["is_private_label"], record["manufacturer"]) == (True, "רמי לוי")
 
 
-def test_private_label_by_item_name_is_excluded():
+def test_store_brand_by_item_name_is_kept_and_marked():
     row = price_row(itemname="חלה קלועה 500 גרם שופרסל", manufacturename="---")
 
-    assert price_row_to_record(row, "Shufersal", "2026-10-01") is None
+    assert price_row_to_record(row, "Shufersal", "2026-10-01")["is_private_label"] is True
 
 
 def test_any_configured_chain_brand_is_a_private_label():
     # private_label_keywords is one list for all chains, so a Shufersal-branded
-    # item is excluded wherever it is sold.
+    # item is marked wherever it is sold.
     row = price_row(itemname="חלה קלועה שופרסל")
 
     assert is_private_label(row)
@@ -254,7 +257,8 @@ def rami_online_row(**overrides):
 
 def test_alternate_tag_spellings_supply_name_and_private_label_check():
     assert price_row_to_record(rami_online_row(), "RamiLevy", "2026-10-01")["name"] == "רביעיית פחיות שוופס"
-    assert price_row_to_record(rami_online_row(manufacturername="רמי לוי"), "RamiLevy", "2026-10-01") is None
+    store_brand = price_row_to_record(rami_online_row(manufacturername="רמי לוי"), "RamiLevy", "2026-10-01")
+    assert (store_brand["manufacturer"], store_brand["is_private_label"]) == ("רמי לוי", True)
 
 
 def test_row_without_a_name_is_excluded():

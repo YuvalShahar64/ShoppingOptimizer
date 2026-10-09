@@ -23,7 +23,14 @@ class ProductModel(BaseModel):
 
     barcode: str = Field(min_length=1)
     name: str = Field(min_length=1)
+    # As written in the chain's file ("תנובה", "לא ידוע", ...); input for the
+    # NLP phase, which derives `brand` from it and the name.
+    manufacturer: str
+    # Assigned by the NLP phase, never by the pipeline; kept across syncs.
     canonical_category: str = ""
+    brand: str = ""
+    # A chain's own brand (מותג פרטי). Still a normal candidate: it is only
+    # left out when the shopper names a different brand.
     is_private_label: bool
     is_universal_barcode: bool
     # Sold by weight; its price is then per 1 kg (pack_size 1000 g).
