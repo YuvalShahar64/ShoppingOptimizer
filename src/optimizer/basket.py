@@ -8,26 +8,39 @@ written the way it's bought online:
 - counted:  a number of packages of an item sold per package, e.g. eggs
             (a carton of 12) x 2. The package size is part of which item it is.
 
+Every line says which products serve it, by exactly one of:
+- category: a canonical_category (assigned by the NLP phase), or
+- barcodes: an explicit list of products.
+
 Every line may name a brand. Without one, any brand serves the line, including
 the chains' own store brands; with one, only that brand does.
 """
 import math
-from typing import Annotated, Literal, Optional, Tuple, Union
+from typing import Annotated, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.config import settings
 from src.units import UNIT, normalize_unit
 
-_LINE = ConfigDict(extra="forbid")
+class _Line(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-
-class WeighedLine(BaseModel):
-    model_config = _LINE
-
-    kind: Literal["weighed"] = "weighed"
+    # What the shopper wrote, for messages.
     item: str = Field(min_length=1)
     brand: Optional[str] = Field(default=None, min_length=1)
+    category: Optional[str] = Field(default=None, min_length=1)
+    barcodes: Optional[List[str]] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _one_way_to_match(self):
+        if (self.category is None) == (self.barcodes is None):
+            raise ValueError("a line needs exactly one of category or barcodes")
+        return self
+
+
+class WeighedLine(_Line):
+    kind: Literal["weighed"] = "weighed"
     kg: float = Field(gt=0)
 
     @field_validator("kg")
@@ -44,12 +57,8 @@ class WeighedLine(BaseModel):
         return self.kg * 1000
 
 
-class PackagedLine(BaseModel):
-    model_config = _LINE
-
+class PackagedLine(_Line):
     kind: Literal["packaged"] = "packaged"
-    item: str = Field(min_length=1)
-    brand: Optional[str] = Field(default=None, min_length=1)
     pack_size: float = Field(gt=0)
     unit: str
     count: int = Field(ge=1)
@@ -71,12 +80,8 @@ class PackagedLine(BaseModel):
         return base, self.pack_size * factor * self.count
 
 
-class CountedLine(BaseModel):
-    model_config = _LINE
-
+class CountedLine(_Line):
     kind: Literal["counted"] = "counted"
-    item: str = Field(min_length=1)
-    brand: Optional[str] = Field(default=None, min_length=1)
     count: int = Field(ge=1)
 
 

@@ -12,6 +12,7 @@
   },
   "optimizer": {
     "default_delivery_fee": 30.0,
-    "weighed_step_kg": 0.5
+    "weighed_step_kg": 0.5,
+    "max_price_age_days": 2
   }
 }

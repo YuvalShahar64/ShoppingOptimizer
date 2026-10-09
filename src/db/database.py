@@ -157,6 +157,43 @@ class DatabaseManager:
     def close(self) -> None:
         self.conn.close()
 
+    # --- Reads -----------------------------------------------------------------
+
+    def find_products(
+        self, category: Optional[str] = None, barcodes: Optional[List[str]] = None
+    ) -> List[sqlite3.Row]:
+        """Products in `category`, or with one of `barcodes`."""
+        if barcodes is not None:
+            return self.conn.execute(
+                f"SELECT * FROM products WHERE barcode IN ({_placeholders(barcodes)})", barcodes
+            ).fetchall()
+        return self.conn.execute("SELECT * FROM products WHERE canonical_category = ?", (category,)).fetchall()
+
+    def listings(self, barcodes: List[str]) -> List[sqlite3.Row]:
+        """Current prices of `barcodes` at every branch, with the products' details."""
+        if not barcodes:
+            return []
+        return self.conn.execute(
+            f"""
+            SELECT pr.chain_id, pr.branch_id, pr.price, p.*
+            FROM prices pr JOIN products p USING (barcode)
+            WHERE pr.barcode IN ({_placeholders(barcodes)})
+            """,
+            barcodes,
+        ).fetchall()
+
+    def synced_branches(self) -> List[sqlite3.Row]:
+        """Every branch with synced prices, with the date of its latest snapshot."""
+        return self.conn.execute(
+            """
+            SELECT b.chain_id, b.chain_name, b.branch_id, b.branch_name, s.snapshot_date
+            FROM branches b JOIN branch_syncs s USING (chain_id, branch_id)
+            ORDER BY b.chain_name
+            """
+        ).fetchall()
+
+    # --- Writes ----------------------------------------------------------------
+
     def upsert_branches(self, branches: List[BranchModel]) -> None:
         with self._transaction():
             for branch in branches:
@@ -356,3 +393,7 @@ def _product_details(product: ProductModel) -> tuple:
         value = getattr(product, column)
         values.append(int(value) if isinstance(value, bool) else value)
     return tuple(values)
+
+
+def _placeholders(values: list) -> str:
+    return ", ".join("?" * len(values))

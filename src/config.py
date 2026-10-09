@@ -63,6 +63,9 @@ class OptimizerSettings(BaseModel):
     default_delivery_fee: float = Field(ge=0)
     # Online stores sell weighed items in fixed steps; requested weights must be a multiple.
     weighed_step_kg: float = Field(gt=0)
+    # A chain's prices are used only if its latest snapshot is from the last
+    # this-many days (2: today's or yesterday's file); older chains are left out.
+    max_price_age_days: int = Field(ge=1)
 
 
 class Settings(BaseModel):
