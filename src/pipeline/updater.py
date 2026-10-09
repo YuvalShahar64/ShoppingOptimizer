@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
 from src.db.database import DatabaseManager, SnapshotTooSmallError
+from src.units import to_base
 
 logger = logging.getLogger(__name__)
 
@@ -375,8 +376,28 @@ def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[
         "name": name,
         "is_private_label": False,
         "is_universal_barcode": is_universal,
+        **pack_details(row),
         "date": date,
     }
+
+
+def pack_details(row: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    What one price buys, in base units (see src/units.py): a weighed item's
+    price is per 1 kg, so its pack is 1000 g; a 1 L carton is 1000 ml; items
+    counted in packages are "unit". Unknown units or sizes give unit "" and
+    pack_size None, so the product can still be bought per package.
+    """
+    is_weighted = _text(row.get("bisweighted")) == "1"
+    try:
+        quantity = float(_text(row.get("quantity")))
+    except ValueError:
+        quantity = 0.0
+    converted = to_base(quantity, _text(row.get("unitqty"))) if quantity > 0 else None
+    if converted is None:
+        return {"is_weighted": is_weighted, "unit": "", "pack_size": None}
+    unit, pack_size = converted
+    return {"is_weighted": is_weighted, "unit": unit, "pack_size": pack_size}
 
 
 def is_universal_barcode(row: Dict[str, Any], code: str) -> bool:

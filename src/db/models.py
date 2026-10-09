@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic import BaseModel, ConfigDict, Field
 
 # strict: no type coercion (e.g. "12.5" is not accepted as a price).
@@ -24,6 +26,12 @@ class ProductModel(BaseModel):
     canonical_category: str = ""
     is_private_label: bool
     is_universal_barcode: bool
+    # Sold by weight; its price is then per 1 kg (pack_size 1000 g).
+    is_weighted: bool
+    # Base unit from src/units.py ("g", "ml", "cm", "unit"), or "" if unknown.
+    unit: str
+    # How many base units one price buys, e.g. 1000 for a 1 L carton; None if unknown.
+    pack_size: Optional[float] = Field(gt=0)
 
 
 class PriceRecordModel(BaseModel):

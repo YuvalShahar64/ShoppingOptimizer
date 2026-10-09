@@ -61,6 +61,8 @@ class OptimizerSettings(BaseModel):
     model_config = _SECTION
 
     default_delivery_fee: float = Field(ge=0)
+    # Online stores sell weighed items in fixed steps; requested weights must be a multiple.
+    weighed_step_kg: float = Field(gt=0)
 
 
 class Settings(BaseModel):

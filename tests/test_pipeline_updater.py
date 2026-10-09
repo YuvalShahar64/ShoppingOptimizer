@@ -26,6 +26,9 @@ def price_row(**overrides):
         "manufacturename": "יפאורה",
         "chainid": "7290058140886",
         "storeid": "001",
+        "bisweighted": "0",
+        "quantity": "1320",
+        "unitqty": 'מ"ל',
     }
     row.update(overrides)
     return row
@@ -59,6 +62,9 @@ def test_price_row_maps_to_schema():
         "name": "רביעיית פחיות שוופס",
         "is_private_label": False,
         "is_universal_barcode": True,
+        "is_weighted": False,
+        "unit": "ml",
+        "pack_size": 1320.0,
         "date": "2026-10-01",
     }
 
@@ -329,3 +335,27 @@ def test_run_pipeline_syncs_each_branch_and_removes_stale_prices(tmp_path, monke
         "rami_levy_100": (4.9, "2026-10-01"),
         "7290000000048": (7.0, "2026-10-02"),
     }
+
+
+def test_weighed_item_is_priced_per_kilo():
+    row = rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", quantity="1", unitqty='ק"ג')
+
+    record = price_row_to_record(row, "RamiLevy", "2026-10-01")
+
+    assert (record["is_weighted"], record["unit"], record["pack_size"]) == (True, "g", 1000.0)
+
+
+def test_pack_size_is_converted_to_base_units_across_spellings():
+    shufersal = price_row_to_record(price_row(quantity="1.00", unitqty="ליטר"), "Shufersal", "2026-10-01")
+    rami = price_row_to_record(price_row(quantity="340", unitqty="גרם"), "RamiLevy", "2026-10-01")
+
+    assert (shufersal["unit"], shufersal["pack_size"]) == ("ml", 1000.0)
+    assert (rami["unit"], rami["pack_size"]) == ("g", 340.0)
+
+
+def test_unknown_unit_or_missing_size_keeps_the_product_without_a_size():
+    unknown = price_row_to_record(price_row(unitqty="קרטון"), "RamiLevy", "2026-10-01")
+    zero = price_row_to_record(price_row(quantity="0.00"), "RamiLevy", "2026-10-01")
+
+    assert (unknown["unit"], unknown["pack_size"]) == ("", None)
+    assert (zero["unit"], zero["pack_size"]) == ("", None)

@@ -29,7 +29,8 @@ def snapshot(branch, items, date="2026-10-01"):
     for barcode, value in items.items():
         price, name = value if isinstance(value, tuple) else (value, f"item {barcode}")
         products.append(ProductModel(barcode=barcode, name=name, is_private_label=False,
-                                     is_universal_barcode=not barcode.startswith("rami_levy_")))
+                                     is_universal_barcode=not barcode.startswith("rami_levy_"),
+                                     is_weighted=False, unit="unit", pack_size=1.0))
         prices.append(PriceRecordModel(barcode=barcode, chain_id=branch.chain_id,
                                        branch_id=branch.branch_id, price=price, date=date))
     return products, prices

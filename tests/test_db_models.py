@@ -6,7 +6,8 @@ from src.db.models import PriceRecordModel, ProductModel
 PRICE = {"barcode": "7290017023212", "chain_id": "7290058140886", "branch_id": "039",
          "price": 12.5, "date": "2026-10-01"}
 PRODUCT = {"barcode": "7290017023212", "name": "רביעיית פחיות שוופס",
-           "is_private_label": False, "is_universal_barcode": True}
+           "is_private_label": False, "is_universal_barcode": True,
+           "is_weighted": False, "unit": "ml", "pack_size": 1320.0}
 
 
 def test_product_canonical_category_defaults_to_empty():

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Bumped whenever SCHEMA changes incompatibly. The database holds only data
 # derived from the chains' files, so an outdated file is rebuilt, not migrated.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS branches (
@@ -45,7 +45,10 @@ CREATE TABLE IF NOT EXISTS products (
     name_chain_id        TEXT NOT NULL,
     canonical_category   TEXT NOT NULL DEFAULT '',
     is_private_label     INTEGER NOT NULL CHECK (is_private_label IN (0, 1)),
-    is_universal_barcode INTEGER NOT NULL CHECK (is_universal_barcode IN (0, 1))
+    is_universal_barcode INTEGER NOT NULL CHECK (is_universal_barcode IN (0, 1)),
+    is_weighted          INTEGER NOT NULL CHECK (is_weighted IN (0, 1)),
+    unit                 TEXT NOT NULL,
+    pack_size            REAL CHECK (pack_size > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_products_category ON products (canonical_category);
 
@@ -77,13 +80,16 @@ CREATE TABLE IF NOT EXISTS branch_syncs (
 
 # Per-connection scratch table holding the snapshot being synced. TEMP tables
 # live outside the database file, so filling it costs no disk writes.
-SNAPSHOT_TABLE = """
+# The product columns a chain's listing describes (everything but barcode,
+# ownership and canonical_category). The snapshot table, the product update
+# and the fingerprint are all built from this list.
+PRODUCT_DETAILS = ["name", "is_private_label", "is_universal_barcode", "is_weighted", "unit", "pack_size"]
+
+SNAPSHOT_TABLE = f"""
 CREATE TEMP TABLE IF NOT EXISTS snapshot (
-    barcode              TEXT PRIMARY KEY,
-    name                 TEXT NOT NULL,
-    is_private_label     INTEGER NOT NULL,
-    is_universal_barcode INTEGER NOT NULL,
-    price                REAL NOT NULL
+    barcode TEXT PRIMARY KEY,
+    {", ".join(PRODUCT_DETAILS)},
+    price   REAL NOT NULL
 )
 """
 
@@ -120,6 +126,8 @@ class DatabaseManager:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA temp_store = MEMORY")
         self._ensure_schema()
+        # Recreated per connection, so its columns always match PRODUCT_DETAILS.
+        self.conn.execute("DROP TABLE IF EXISTS temp.snapshot")
         self.conn.execute(SNAPSHOT_TABLE)
 
     def _ensure_schema(self) -> None:
@@ -223,36 +231,25 @@ class DatabaseManager:
     def _load_snapshot(self, products: List[ProductModel], prices: List[PriceRecordModel]) -> None:
         by_barcode = {p.barcode: p for p in products}
         self.conn.execute("DELETE FROM temp.snapshot")
+        placeholders = ", ".join("?" * (len(PRODUCT_DETAILS) + 2))
         self.conn.executemany(
-            "INSERT OR REPLACE INTO temp.snapshot VALUES (?, ?, ?, ?, ?)",
-            [
-                (
-                    p.barcode,
-                    by_barcode[p.barcode].name,
-                    int(by_barcode[p.barcode].is_private_label),
-                    int(by_barcode[p.barcode].is_universal_barcode),
-                    p.price,
-                )
-                for p in prices
-            ],
+            f"INSERT OR REPLACE INTO temp.snapshot VALUES ({placeholders})",
+            [(p.barcode, *_product_details(by_barcode[p.barcode]), p.price) for p in prices],
         )
 
     def _sync_products(self, chain_id: str) -> int:
         # New products are owned by this chain. Existing ones are updated only by
         # their owning chain, and only when something changed. canonical_category
         # is never updated, so categories assigned later (by the NLP phase) survive.
+        columns = ", ".join(PRODUCT_DETAILS)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in PRODUCT_DETAILS)
+        changed = " OR ".join(f"products.{c} IS NOT excluded.{c}" for c in PRODUCT_DETAILS)
         return self.conn.execute(
-            """
-            INSERT INTO products (barcode, name, name_chain_id, is_private_label, is_universal_barcode)
-            SELECT barcode, name, ?, is_private_label, is_universal_barcode FROM temp.snapshot WHERE true
-            ON CONFLICT (barcode) DO UPDATE SET
-                name = excluded.name,
-                is_private_label = excluded.is_private_label,
-                is_universal_barcode = excluded.is_universal_barcode
-            WHERE products.name_chain_id = excluded.name_chain_id
-              AND (products.name IS NOT excluded.name
-                   OR products.is_private_label IS NOT excluded.is_private_label
-                   OR products.is_universal_barcode IS NOT excluded.is_universal_barcode)
+            f"""
+            INSERT INTO products (barcode, name_chain_id, {columns})
+            SELECT barcode, ?, {columns} FROM temp.snapshot WHERE true
+            ON CONFLICT (barcode) DO UPDATE SET {updates}
+            WHERE products.name_chain_id = excluded.name_chain_id AND ({changed})
             """,
             (chain_id,),
         ).rowcount
@@ -341,13 +338,16 @@ def snapshot_fingerprint(products: List[ProductModel], prices: List[PriceRecordM
     """Hash of the snapshot's content, independent of row order."""
     by_barcode = {p.barcode: p for p in products}
     lines = sorted(
-        "\t".join([
-            p.barcode,
-            f"{p.price:.2f}",
-            by_barcode[p.barcode].name,
-            str(int(by_barcode[p.barcode].is_private_label)),
-            str(int(by_barcode[p.barcode].is_universal_barcode)),
-        ])
+        "\t".join([p.barcode, f"{p.price:.2f}", *map(str, _product_details(by_barcode[p.barcode]))])
         for p in prices
     )
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _product_details(product: ProductModel) -> tuple:
+    """The product's PRODUCT_DETAILS values, as stored (booleans as 0/1)."""
+    values = []
+    for column in PRODUCT_DETAILS:
+        value = getattr(product, column)
+        values.append(int(value) if isinstance(value, bool) else value)
+    return tuple(values)
