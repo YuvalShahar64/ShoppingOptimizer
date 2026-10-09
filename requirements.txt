@@ -4,3 +4,4 @@ anthropic
 il-supermarket-scraper
 il-supermarket-parser
 python-dotenv
+scipy

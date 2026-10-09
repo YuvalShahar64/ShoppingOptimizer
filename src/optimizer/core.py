@@ -1,98 +1,204 @@
-import itertools
-import math
-from typing import List, Dict, Any, Optional, Tuple
+"""
+Chooses which chain buys each shopping-list line so the whole basket, delivery
+included, costs as little as possible.
 
+Each chain's delivery terms (src/config.py: optimizer.delivery) make this more
+than "buy every line where it's cheapest": a chain costs its delivery fee once
+if used, the fee is waived when the chain's subtotal reaches its free-delivery
+threshold, and a used chain must reach its minimum order. So paying a little
+more for a line can pay off by reaching a threshold or avoiding a second fee.
+
+It is solved exactly as a mixed-integer linear program (scipy / HiGHS):
+    x[l, c] = 1 if line l is bought at chain c
+    u[c]    = 1 if chain c is used
+    f[c]    = 1 if chain c's delivery is free
+    minimize  sum cost[l, c] * x[l, c] + sum fee[c] * (u[c] - f[c])
+    subject to
+        every line is bought at exactly one chain   sum_c x[l, c] = 1
+        only at used chains                          x[l, c] <= u[c]
+        minimum order                                subtotal[c] >= min_order[c] * u[c]
+        free delivery only above the threshold       subtotal[c] >= threshold[c] * f[c],  f[c] <= u[c]
+Money is in agorot. Ties are broken toward chains listed first, so results are
+deterministic.
+"""
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+
+from src.chains import LABELS_BY_CHAIN_ID
 from src.config import settings
+from src.optimizer.offers import OfferTable
 
 
-def _to_agorot(nis: float) -> float:
-    # Money is summed as whole agorot so totals are exact and ties compare equal.
-    # Missing items stay at infinity.
-    return nis if math.isinf(nis) else round(nis * 100)
+@dataclass(frozen=True)
+class DeliveryRules:
+    fee: int
+    free_threshold: Optional[int] = None
+    min_order: Optional[int] = None
 
 
-def _to_nis(agorot: int) -> float:
-    return agorot / 100
+@dataclass
+class Solution:
+    # line index -> chain_id
+    assignment: Dict[int, str]
+    # chain_id -> delivery paid (0 when free)
+    delivery: Dict[str, int]
+    groceries: int
+
+    @property
+    def total(self) -> int:
+        return self.groceries + sum(self.delivery.values())
 
 
-def optimize_basket(
-    items: List[str],
-    available_stores: List[str],
-    pricing_matrix: Dict[str, Dict[str, float]],
-    delivery_fee: Optional[float] = None
-) -> Dict[str, Any]:
-    if delivery_fee is None:
-        delivery_fee = settings.optimizer.default_delivery_fee
-    fee = round(delivery_fee * 100)
-
-    # An empty basket needs no store and no delivery.
-    if not items:
-        return _success_response([], (), fee)
-
-    best_cost = math.inf
-    best_allocation: Optional[List[Tuple[str, str, int]]] = None
-    best_store_combination: Tuple[str, ...] = tuple()
-
-    for r in range(1, len(available_stores) + 1):
-        for store_subset in itertools.combinations(available_stores, r):
-            subset_total_cost = len(store_subset) * fee
-            # A list, not a dict, so an item listed twice is bought and shown twice.
-            item_allocation = []
-            is_feasible = True
-
-            for item in items:
-                min_price = math.inf
-                best_store_for_item = None
-
-                for store in store_subset:
-                    price = _to_agorot(pricing_matrix.get(item, {}).get(store, math.inf))
-                    if price < min_price:
-                        min_price = price
-                        best_store_for_item = store
-
-                if min_price == math.inf:
-                    is_feasible = False
-                    break
-
-                subset_total_cost += min_price
-                item_allocation.append((item, best_store_for_item, min_price))
-
-            if is_feasible and subset_total_cost < best_cost:
-                best_cost = subset_total_cost
-                best_allocation = item_allocation
-                best_store_combination = store_subset
-
-    if best_allocation is None:
-        return {"status": "error", "message": "Unfulfillable basket"}
-
-    return _success_response(best_allocation, best_store_combination, fee)
+def delivery_rules(chain_ids: List[str]) -> Dict[str, DeliveryRules]:
+    """The configured delivery terms of each chain, in agorot."""
+    rules = {}
+    for chain_id in chain_ids:
+        terms = settings.optimizer.delivery[LABELS_BY_CHAIN_ID[chain_id]]
+        rules[chain_id] = DeliveryRules(
+            fee=_agorot(terms.fee),
+            free_threshold=None if terms.free_delivery_threshold is None else _agorot(terms.free_delivery_threshold),
+            min_order=None if terms.min_order is None else _agorot(terms.min_order),
+        )
+    return rules
 
 
-def _success_response(
-    allocation: List[Tuple[str, str, int]],
-    store_combination: Tuple[str, ...],
-    fee: int,
-) -> Dict[str, Any]:
-    stores_summary = []
-    for store in store_combination:
-        store_items = [(name, price) for name, s, price in allocation if s == store]
-        stores_summary.append({
-            "chain_id": store,
-            "delivery_fee": _to_nis(fee),
-            "subtotal": _to_nis(sum(price for _, price in store_items)),
-            "items": [{"name": name, "price": _to_nis(price)} for name, price in store_items]
+def solve(costs: List[Dict[str, int]], rules: Dict[str, DeliveryRules], chains: List[str]) -> Optional[Solution]:
+    """
+    costs[l][c]: the cost in agorot of buying line l at chain c (absent if c
+    can't serve l). `chains` lists the chains in tie-break order. Returns the
+    cheapest Solution, or None if no assignment satisfies the minimum orders.
+    """
+    if not costs:
+        return Solution({}, {}, 0)
+    rank = {c: i + 1 for i, c in enumerate(chains)}
+    x = [(l, c) for l, line in enumerate(costs) for c in chains if c in line]
+    free = [c for c in chains if rules[c].free_threshold is not None]
+    n_x, n_u = len(x), len(chains)
+    u_index = {c: n_x + i for i, c in enumerate(chains)}
+    f_index = {c: n_x + n_u + i for i, c in enumerate(free)}
+    n = n_x + n_u + len(free)
+
+    # Money first, then the tie-break: the objective is money * scale + preference,
+    # with scale larger than any possible preference total.
+    preference = np.zeros(n)
+    money = np.zeros(n)
+    for i, (l, c) in enumerate(x):
+        money[i] = costs[l][c]
+        preference[i] = rank[c]
+    for c in chains:
+        money[u_index[c]] = rules[c].fee
+        preference[u_index[c]] = rank[c]
+    for c in free:
+        money[f_index[c]] = -rules[c].fee
+    scale = preference.sum() + 1
+    objective = money * scale + preference
+
+    rows, lower, upper = [], [], []
+
+    def constrain(coefficients: Dict[int, float], lo: float, hi: float) -> None:
+        row = np.zeros(n)
+        for index, value in coefficients.items():
+            row[index] = value
+        rows.append(row)
+        lower.append(lo)
+        upper.append(hi)
+
+    for l in range(len(costs)):
+        constrain({i: 1 for i, (line, _) in enumerate(x) if line == l}, 1, 1)
+    for i, (_, c) in enumerate(x):
+        constrain({i: 1, u_index[c]: -1}, -np.inf, 0)
+    for c in chains:
+        subtotal = {i: costs[l][chain] for i, (l, chain) in enumerate(x) if chain == c}
+        min_order, threshold = rules[c].min_order, rules[c].free_threshold
+        if min_order:
+            constrain({**subtotal, u_index[c]: -min_order}, 0, np.inf)
+        if threshold is not None:
+            constrain({**subtotal, f_index[c]: -threshold}, 0, np.inf)
+            constrain({f_index[c]: 1, u_index[c]: -1}, -np.inf, 0)
+
+    result = milp(
+        objective,
+        constraints=LinearConstraint(np.array(rows), np.array(lower), np.array(upper)),
+        integrality=np.ones(n),
+        bounds=Bounds(0, 1),
+        options={"mip_rel_gap": 0},
+    )
+    if result.status != 0:
+        return None
+
+    chosen = np.round(result.x).astype(int)
+    assignment = {l: c for i, (l, c) in enumerate(x) if chosen[i]}
+    groceries = sum(costs[l][c] for l, c in assignment.items())
+    delivery = {}
+    for c in chains:
+        if chosen[u_index[c]]:
+            delivery[c] = 0 if c in f_index and chosen[f_index[c]] else rules[c].fee
+    return Solution(assignment, delivery, groceries)
+
+
+def optimize(table: OfferTable, rules: Optional[Dict[str, DeliveryRules]] = None) -> Dict[str, Any]:
+    """The cheapest basket for an OfferTable, as a JSON-ready dict."""
+    chains = [c.chain_id for c in table.chains if c.is_fresh]
+    rules = rules or delivery_rules(chains)
+    costs = [{c: plan.cost_agorot for c, plan in lo.plans.items()} for lo in table.lines]
+    unavailable = [
+        {"item": u.line.item, "reason": u.reason, "message": u.message} for u in table.unavailable
+    ]
+    base = {"unavailable_items": unavailable, "warnings": table.warnings}
+
+    if not table.lines:
+        return {"status": "error", "message": "Nothing on the list can be bought", **base}
+    solution = solve(costs, rules, chains)
+    if solution is None:
+        return {"status": "error", "message": "No combination of chains meets their minimum orders", **base}
+
+    by_chain = {c.chain_id: c for c in table.chains}
+    chain_results = []
+    for chain_id, fee in solution.delivery.items():
+        lines = [(l, table.lines[l]) for l, c in sorted(solution.assignment.items()) if c == chain_id]
+        subtotal = sum(lo.plans[chain_id].cost_agorot for _, lo in lines)
+        chain_results.append({
+            "chain_id": chain_id,
+            "chain_name": by_chain[chain_id].chain_name,
+            "branch_name": by_chain[chain_id].branch_name,
+            "prices_date": by_chain[chain_id].snapshot_date,
+            "delivery_fee": _nis(fee),
+            "free_delivery": fee == 0,
+            "subtotal": _nis(subtotal),
+            "items": [_line_result(lo, lo.plans[chain_id]) for _, lo in lines],
         })
 
-    groceries = sum(price for _, _, price in allocation)
-    delivery = len(store_combination) * fee
-
     return {
-        "status": "success",
+        "status": "partial" if unavailable else "success",
         "summary": {
-            "total_stores_used": len(store_combination),
-            "total_delivery_fee": _to_nis(delivery),
-            "groceries_subtotal": _to_nis(groceries),
-            "grand_total": _to_nis(groceries + delivery)
+            "chains_used": len(solution.delivery),
+            "delivery_total": _nis(sum(solution.delivery.values())),
+            "groceries_total": _nis(solution.groceries),
+            "grand_total": _nis(solution.total),
         },
-        "stores": stores_summary
+        "chains": chain_results,
+        **base,
     }
+
+
+def _line_result(line_offers, plan) -> Dict[str, Any]:
+    return {
+        "item": line_offers.line.item,
+        "cost": _nis(plan.cost_agorot),
+        "products": [
+            {"barcode": i.offer.barcode, "name": i.offer.name, "quantity": i.quantity, "cost": _nis(i.cost_agorot)}
+            for i in plan.items
+        ],
+        "notes": plan.notes,
+    }
+
+
+def _agorot(nis: float) -> int:
+    return round(nis * 100)
+
+
+def _nis(agorot: int) -> float:
+    return agorot / 100

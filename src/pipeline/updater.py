@@ -12,6 +12,7 @@ from il_supermarket_parsers.parser_factory import ParserFactory
 from il_supermarket_parsers.utils.loading_utils import DumpFile, file_name_to_components
 from pydantic import ValidationError
 
+from src.chains import CHAINS
 from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
 from src.db.database import DatabaseManager, SnapshotTooSmallError
@@ -21,20 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Tunable settings (target chains, keywords, output folder, days of price files)
 # live in config.json. The constants below are facts about the published data
-# and the packages, not settings.
-
-# Every chain config.json may target: our chain label -> the enum name shared
-# by the scraper and parser packages.
-CHAIN_PACKAGE_NAMES = {
-    "RamiLevy": "RAMI_LEVY",
-    "Shufersal": "SHUFERSAL",
-}
-
-# Prefixed to chain-internal item codes so they cannot collide across chains.
-CHAIN_SLUGS = {
-    "RamiLevy": "rami_levy",
-    "Shufersal": "shufersal",
-}
+# and the packages, not settings. The supported chains are in src/chains.py.
 
 # V1 location strategy: each chain is priced by its single online fulfillment
 # branch. The Stores files mark it with StoreType 2 (online) or 3 (physical +
@@ -58,9 +46,9 @@ class SupermarketDataPipeline:
     def __init__(self, output_dir: Optional[str] = None):
         self.output_dir = output_dir or str(settings.scraper.output_path)
         self.target_chains = list(settings.scraper.target_chains)
-        unknown = [c for c in self.target_chains if c not in CHAIN_PACKAGE_NAMES]
+        unknown = [c for c in self.target_chains if c not in CHAINS]
         if unknown:
-            raise ValueError(f"Unsupported target_chains {unknown}; supported: {list(CHAIN_PACKAGE_NAMES)}")
+            raise ValueError(f"Unsupported target_chains {unknown}; supported: {list(CHAINS)}")
 
     def download_stores(self) -> List[str]:
         """
@@ -267,7 +255,7 @@ class SupermarketDataPipeline:
 
     def _scrape(self, files_types: List[str], file_name_regex: Optional[str] = None) -> None:
         task = ScarpingTask(
-            enabled_scrapers=[CHAIN_PACKAGE_NAMES[c] for c in self.target_chains],
+            enabled_scrapers=[CHAINS[c].package_name for c in self.target_chains],
             files_types=files_types,
             file_name_regex=file_name_regex,
             multiprocessing=len(self.target_chains),
@@ -372,7 +360,7 @@ def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[
         return None
 
     return {
-        "barcode": code if is_universal else f"{CHAIN_SLUGS[chain]}_{code}",
+        "barcode": code if is_universal else f"{CHAINS[chain].slug}_{code}",
         "chain_id": _text(row.get("chainid")),
         "branch_id": _text(row.get("storeid")),
         "price": price,
@@ -431,12 +419,12 @@ def _branch_keys(branches: List[Dict[str, Any]]) -> set:
 
 
 def _dump_folder(chain: str) -> str:
-    return DumpFolderNames[CHAIN_PACKAGE_NAMES[chain]].value
+    return DumpFolderNames[CHAINS[chain].package_name].value
 
 
 def _read_rows(chain: str, path: str) -> List[Dict[str, Any]]:
     dump = file_name_to_components(os.path.dirname(path), os.path.basename(path))
-    converter = ParserFactory[CHAIN_PACKAGE_NAMES[chain]].value()
+    converter = ParserFactory[CHAINS[chain].package_name].value()
 
     async def collect():
         return [row async for row in converter.read(dump)]
