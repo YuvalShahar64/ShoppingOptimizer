@@ -67,6 +67,11 @@ class DeliverySettings(BaseModel):
     free_delivery_threshold: Optional[float] = Field(gt=0)
     # A chain can only be used if its subtotal reaches this; null = no minimum.
     min_order: Optional[float] = Field(ge=0)
+    # Whether you belong to the chain's club (Rami Levy's means paying with its
+    # credit card). Members get the chain's member-only promotions and member_fee.
+    club_member: bool
+    # Delivery fee for club members, if the chain offers one; null = same as fee.
+    member_fee: Optional[float] = Field(ge=0)
 
 
 class OptimizerSettings(BaseModel):

@@ -20,6 +20,11 @@ It is solved exactly as a mixed-integer linear program (scipy / HiGHS):
         free delivery only above the threshold       subtotal[c] >= threshold[c] * f[c],  f[c] <= u[c]
 Money is in agorot. Ties are broken toward chains listed first, so results are
 deterministic.
+
+cost[l, c] already includes the chain's deals on line l (src/optimizer/purchase.py).
+Deals are applied per line: a deal that needs units from two lines is not
+combined, so a total can come out slightly high, never low. A deal with a use
+limit counted in two lines at the same chain is reported in the warnings.
 """
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -57,8 +62,9 @@ def delivery_rules(chain_ids: List[str]) -> Dict[str, DeliveryRules]:
     rules = {}
     for chain_id in chain_ids:
         terms = settings.optimizer.delivery[LABELS_BY_CHAIN_ID[chain_id]]
+        fee = terms.member_fee if terms.club_member and terms.member_fee is not None else terms.fee
         rules[chain_id] = DeliveryRules(
-            fee=_agorot(terms.fee),
+            fee=_agorot(fee),
             free_threshold=None if terms.free_delivery_threshold is None else _agorot(terms.free_delivery_threshold),
             min_order=None if terms.min_order is None else _agorot(terms.min_order),
         )
@@ -157,9 +163,14 @@ def optimize(table: OfferTable, rules: Optional[Dict[str, DeliveryRules]] = None
 
     by_chain = {c.chain_id: c for c in table.chains}
     chain_results = []
+    savings = 0
+    warnings = list(table.warnings)
     for chain_id, fee in solution.delivery.items():
         lines = [(l, table.lines[l]) for l, c in sorted(solution.assignment.items()) if c == chain_id]
         subtotal = sum(lo.plans[chain_id].cost_agorot for _, lo in lines)
+        chain_savings = sum(lo.plans[chain_id].saving_agorot for _, lo in lines)
+        savings += chain_savings
+        warnings += _shared_limited_deals(by_chain[chain_id].chain_name, [lo.plans[chain_id] for _, lo in lines])
         chain_results.append({
             "chain_id": chain_id,
             "chain_name": by_chain[chain_id].chain_name,
@@ -168,6 +179,7 @@ def optimize(table: OfferTable, rules: Optional[Dict[str, DeliveryRules]] = None
             "delivery_fee": _nis(fee),
             "free_delivery": fee == 0,
             "subtotal": _nis(subtotal),
+            "deal_savings": _nis(chain_savings),
             "items": [_line_result(lo, lo.plans[chain_id]) for _, lo in lines],
         })
 
@@ -178,22 +190,44 @@ def optimize(table: OfferTable, rules: Optional[Dict[str, DeliveryRules]] = None
             "delivery_total": _nis(sum(solution.delivery.values())),
             "groceries_total": _nis(solution.groceries),
             "grand_total": _nis(solution.total),
+            "deal_savings": _nis(savings),
         },
         "chains": chain_results,
-        **base,
+        **{**base, "warnings": warnings},
     }
+
+
+def _shared_limited_deals(chain_name: str, plans) -> List[str]:
+    """Deals with a use limit that more than one line counted on."""
+    lines_using: Dict[str, set] = {}
+    deals = {}
+    for index, plan in enumerate(plans):
+        for item in plan.items:
+            if item.deal is not None and item.deal.max_uses is not None:
+                lines_using.setdefault(item.deal.promotion_id, set()).add(index)
+                deals[item.deal.promotion_id] = item.deal
+    return [
+        f"{chain_name}: the deal \"{deals[pid].description}\" is limited to {deals[pid].max_uses} per order "
+        f"and was counted on {len(used)} lines; the total may be slightly low"
+        for pid, used in lines_using.items() if len(used) > 1
+    ]
 
 
 def _line_result(line_offers, plan) -> Dict[str, Any]:
     return {
         "item": line_offers.line.item,
         "cost": _nis(plan.cost_agorot),
-        "products": [
-            {"barcode": i.offer.barcode, "name": i.offer.name, "quantity": i.quantity, "cost": _nis(i.cost_agorot)}
-            for i in plan.items
-        ],
+        "products": [_product_result(i) for i in plan.items],
         "notes": plan.notes,
     }
+
+
+def _product_result(item) -> Dict[str, Any]:
+    result = {"barcode": item.offer.barcode, "name": item.offer.name, "quantity": item.quantity,
+              "cost": _nis(item.cost_agorot)}
+    if item.deal is not None:
+        result["deal"] = {"description": item.deal.description, "saving": _nis(item.saving_agorot)}
+    return result
 
 
 def _agorot(nis: float) -> int:

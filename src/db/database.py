@@ -8,6 +8,7 @@ Prices missing from the snapshot are deleted. An identical snapshot is skipped.
 """
 import datetime
 import hashlib
+import json
 import logging
 import sqlite3
 from contextlib import contextmanager
@@ -16,13 +17,13 @@ from pathlib import Path
 from typing import Iterator, List, Optional, Union
 
 from src.config import settings
-from src.db.models import BranchModel, PriceRecordModel, ProductModel
+from src.db.models import BranchModel, PriceRecordModel, ProductModel, PromotionModel
 
 logger = logging.getLogger(__name__)
 
 # Bumped whenever SCHEMA changes incompatibly. The database holds only data
 # derived from the chains' files, so an outdated file is rebuilt, not migrated.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS branches (
@@ -81,6 +82,51 @@ CREATE TABLE IF NOT EXISTS branch_syncs (
     PRIMARY KEY (chain_id, branch_id),
     FOREIGN KEY (chain_id, branch_id) REFERENCES branches (chain_id, branch_id)
 );
+
+-- A branch's current deals, normalized from its PromoFull file (see
+-- PromotionModel). content_hash lets a daily sync rewrite only changed deals.
+CREATE TABLE IF NOT EXISTS promotions (
+    chain_id           TEXT NOT NULL,
+    branch_id          TEXT NOT NULL,
+    promotion_id       TEXT NOT NULL,
+    description        TEXT NOT NULL,
+    kind               TEXT,
+    min_qty            REAL,
+    discounted_price   REAL,
+    discount_rate      REAL,
+    paid_qty           INTEGER,
+    max_uses           INTEGER,
+    member_only        INTEGER NOT NULL CHECK (member_only IN (0, 1)),
+    starts_at          TEXT NOT NULL,
+    ends_at            TEXT NOT NULL,
+    supported          INTEGER NOT NULL CHECK (supported IN (0, 1)),
+    unsupported_reason TEXT NOT NULL,
+    content_hash       TEXT NOT NULL,
+    PRIMARY KEY (chain_id, branch_id, promotion_id),
+    FOREIGN KEY (chain_id, branch_id) REFERENCES branches (chain_id, branch_id)
+);
+
+CREATE TABLE IF NOT EXISTS promotion_items (
+    chain_id     TEXT NOT NULL,
+    branch_id    TEXT NOT NULL,
+    promotion_id TEXT NOT NULL,
+    barcode      TEXT NOT NULL,
+    is_gift      INTEGER NOT NULL CHECK (is_gift IN (0, 1)),
+    PRIMARY KEY (chain_id, branch_id, promotion_id, barcode),
+    FOREIGN KEY (chain_id, branch_id, promotion_id)
+        REFERENCES promotions (chain_id, branch_id, promotion_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_promotion_items_barcode ON promotion_items (barcode, chain_id);
+
+CREATE TABLE IF NOT EXISTS promotion_syncs (
+    chain_id      TEXT NOT NULL,
+    branch_id     TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL,
+    snapshot_date TEXT NOT NULL,
+    synced_at     TEXT NOT NULL,
+    PRIMARY KEY (chain_id, branch_id),
+    FOREIGN KEY (chain_id, branch_id) REFERENCES branches (chain_id, branch_id)
+);
 """
 
 # Per-connection scratch table holding the snapshot being synced. TEMP tables
@@ -116,6 +162,15 @@ class SyncResult:
     unchanged: int = 0
     products_written: int = 0
     names_handed_over: int = 0
+
+
+@dataclass
+class PromotionSyncResult:
+    skipped: bool = False
+    inserted: int = 0
+    updated: int = 0
+    deleted: int = 0
+    unchanged: int = 0
 
 
 class DatabaseManager:
@@ -178,6 +233,23 @@ class DatabaseManager:
             SELECT pr.chain_id, pr.branch_id, pr.price, p.*
             FROM prices pr JOIN products p USING (barcode)
             WHERE pr.barcode IN ({_placeholders(barcodes)})
+            """,
+            barcodes,
+        ).fetchall()
+
+    def promotions_for(self, barcodes: List[str]) -> List[sqlite3.Row]:
+        """
+        The supported deals `barcodes` are part of, at every branch, one row per
+        (deal, barcode). Gift items (the free product of a deal) are left out.
+        """
+        if not barcodes:
+            return []
+        return self.conn.execute(
+            f"""
+            SELECT i.barcode, pr.*
+            FROM promotion_items i JOIN promotions pr USING (chain_id, branch_id, promotion_id)
+            WHERE pr.supported = 1 AND i.is_gift = 0 AND i.barcode IN ({_placeholders(barcodes)})
+            ORDER BY pr.promotion_id
             """,
             barcodes,
         ).fetchall()
@@ -256,6 +328,82 @@ class DatabaseManager:
                 result.names_handed_over = self._hand_over_names(branch.chain_id)
             self._record_sync(branch, fingerprint, snapshot_date)
             return result
+
+    def sync_branch_promotions(
+        self, branch: BranchModel, promotions: List[PromotionModel], snapshot_date: str
+    ) -> PromotionSyncResult:
+        """
+        Makes the stored deals of `branch` match the snapshot `promotions`: new
+        and changed deals are written, deals missing from the snapshot (ended)
+        are deleted with their items, unchanged deals aren't touched. An
+        identical snapshot is skipped. An empty snapshot is refused while deals
+        are stored, since a chain publishing no deals at all means a broken file.
+        """
+        key = (branch.chain_id, branch.branch_id)
+        foreign = [p for p in promotions if (p.chain_id, p.branch_id) != key]
+        if foreign:
+            raise ValueError(f"{len(foreign)} promotions are not for branch {key}")
+        snapshot = {p.promotion_id: (p, _promotion_hash(p)) for p in promotions}
+        fingerprint = hashlib.sha256("\n".join(sorted(h for _, h in snapshot.values())).encode()).hexdigest()
+
+        with self._transaction():
+            self._upsert_branch(branch)
+            stored_sync = self.conn.execute(
+                "SELECT fingerprint FROM promotion_syncs WHERE chain_id = ? AND branch_id = ?", key
+            ).fetchone()
+            if stored_sync and stored_sync["fingerprint"] == fingerprint:
+                self._record_promotion_sync(branch, fingerprint, snapshot_date)
+                return PromotionSyncResult(skipped=True, unchanged=len(snapshot))
+
+            stored = {row[0]: row[1] for row in self.conn.execute(
+                "SELECT promotion_id, content_hash FROM promotions WHERE chain_id = ? AND branch_id = ?", key
+            )}
+            if stored and not snapshot:
+                raise SnapshotTooSmallError(f"{branch.branch_name}: promotions snapshot is empty, {len(stored)} stored")
+
+            result = PromotionSyncResult()
+            stale = [pid for pid, h in stored.items() if pid not in snapshot or snapshot[pid][1] != h]
+            self.conn.executemany(
+                "DELETE FROM promotions WHERE chain_id = ? AND branch_id = ? AND promotion_id = ?",
+                [(*key, pid) for pid in stale],
+            )
+            for pid, (promotion, content_hash) in snapshot.items():
+                if stored.get(pid) == content_hash:
+                    result.unchanged += 1
+                    continue
+                if pid in stored:
+                    result.updated += 1
+                else:
+                    result.inserted += 1
+                self._insert_promotion(promotion, content_hash)
+            result.deleted = sum(1 for pid in stale if pid not in snapshot)
+            self._record_promotion_sync(branch, fingerprint, snapshot_date)
+            return result
+
+    def _insert_promotion(self, p: PromotionModel, content_hash: str) -> None:
+        fields = p.model_dump(exclude={"items"})
+        fields.update(member_only=int(p.member_only), supported=int(p.supported), content_hash=content_hash)
+        self.conn.execute(
+            f"INSERT INTO promotions ({', '.join(fields)}) VALUES ({', '.join(':' + c for c in fields)})", fields
+        )
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO promotion_items VALUES (?, ?, ?, ?, ?)",
+            [(p.chain_id, p.branch_id, p.promotion_id, i.barcode, int(i.is_gift)) for i in p.items],
+        )
+
+    def _record_promotion_sync(self, branch: BranchModel, fingerprint: str, snapshot_date: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO promotion_syncs (chain_id, branch_id, fingerprint, snapshot_date, synced_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (chain_id, branch_id) DO UPDATE SET
+                fingerprint = excluded.fingerprint,
+                snapshot_date = excluded.snapshot_date,
+                synced_at = excluded.synced_at
+            """,
+            (branch.chain_id, branch.branch_id, fingerprint, snapshot_date,
+             datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")),
+        )
 
     def _upsert_branch(self, branch: BranchModel) -> None:
         self.conn.execute(
@@ -397,3 +545,10 @@ def _product_details(product: ProductModel) -> tuple:
 
 def _placeholders(values: list) -> str:
     return ", ".join("?" * len(values))
+
+
+def _promotion_hash(promotion: PromotionModel) -> str:
+    """Hash of a deal's content, items included (in a stable order)."""
+    content = promotion.model_dump()
+    content["items"] = sorted((i["barcode"], i["is_gift"]) for i in content["items"])
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()

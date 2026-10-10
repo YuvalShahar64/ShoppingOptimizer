@@ -2,7 +2,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from src.optimizer.basket import BasketLine, CountedLine, PackagedLine, WeighedLine
-from src.optimizer.purchase import Offer, plan_purchase
+from src.optimizer.purchase import Deal, Offer, plan_purchase
 
 
 def milk(size_ml, price, barcode=None):
@@ -193,3 +193,166 @@ def test_lines_name_a_brand_only_when_given():
     assert PackagedLine(item="milk", category="c", pack_size=1, unit="ליטר", count=1, brand="תנובה").brand == "תנובה"
     with pytest.raises(ValidationError):
         CountedLine(item="eggs", category="c", count=1, brand="")
+
+
+# --- Deals ----------------------------------------------------------------------
+
+def deal(kind="bundle", min_qty=2, price=None, rate=None, paid=None, max_uses=None, pid="p1"):
+    return Deal(pid, f"deal {pid}", kind, min_qty, price, rate, paid, max_uses)
+
+
+def soap(price=10.0, barcode="soap", deals=()):
+    return Offer(barcode, f"soap {barcode}", price, False, "unit", 1, tuple(deals))
+
+
+def lines_of(plan):
+    """[(barcode, quantity, deal id or None)] of a plan."""
+    return sorted((i.offer.barcode, i.quantity, i.deal.promotion_id if i.deal else None) for i in plan.items)
+
+
+def eggs(count):
+    return CountedLine(item="x", category="c", count=count)
+
+
+def test_bundle_is_used_as_many_times_as_it_fits_and_the_rest_is_regular():
+    plan = plan_purchase(eggs(5), [soap(deals=[deal(price=15.0)])])
+
+    assert lines_of(plan) == [("soap", 1, None), ("soap", 4, "p1")]
+    assert (plan.cost_agorot, plan.saving_agorot) == (4000, 1000)
+
+
+def test_deal_is_not_reached_by_buying_more_than_asked():
+    # "3 for 20" would be cheaper than 2 x 10, but the line asks for 2.
+    plan = plan_purchase(eggs(2), [soap(deals=[deal(min_qty=3, price=20.0)])])
+
+    assert lines_of(plan) == [("soap", 2, None)] and plan.cost_agorot == 2000
+
+
+def test_deal_dearer_than_the_regular_price_is_ignored():
+    plan = plan_purchase(eggs(2), [soap(deals=[deal(price=25.0)])])
+
+    assert lines_of(plan) == [("soap", 2, None)] and plan.saving_agorot == 0
+
+
+def test_deal_can_make_a_dearer_product_the_cheapest():
+    offers = [soap(9.0, "cheap"), soap(12.0, "brand", [deal(price=15.0)])]
+
+    assert lines_of(plan_purchase(eggs(2), offers)) == [("brand", 2, "p1")]
+
+
+def test_bundle_mixes_products_of_the_same_deal():
+    # One "2 for 15" deal on both soaps; 3 units: the deal covers 2, the cheaper regular soap the third.
+    shared = deal(price=15.0)
+    offers = [soap(9.0, "a", [shared]), soap(12.0, "b", [shared])]
+
+    plan = plan_purchase(eggs(3), offers)
+
+    assert plan.cost_agorot == 2400 and len([i for i in plan.items if i.deal]) == 1
+
+
+def test_buy_x_get_y_pays_only_for_paid_units():
+    plan = plan_purchase(eggs(6), [soap(deals=[deal("buy_x_get_y", min_qty=3, paid=2)])])
+
+    assert lines_of(plan) == [("soap", 6, "p1")]
+    assert (plan.cost_agorot, plan.saving_agorot) == (4000, 2000)
+
+
+def test_percent_off_from_one_unit_discounts_every_unit():
+    plan = plan_purchase(eggs(3), [soap(deals=[deal("percent_off", min_qty=1, rate=25)])])
+
+    assert plan.cost_agorot == 2250
+
+
+def test_percent_off_needs_its_minimum_quantity():
+    offers = [soap(deals=[deal("percent_off", min_qty=3, rate=50)])]
+
+    assert plan_purchase(eggs(2), offers).cost_agorot == 2000
+    assert plan_purchase(eggs(4), offers).cost_agorot == 2500  # 3 at half price, 1 regular
+
+
+def test_use_limit_is_respected():
+    plan = plan_purchase(eggs(6), [soap(deals=[deal(price=15.0, max_uses=1)])])
+
+    assert lines_of(plan) == [("soap", 2, "p1"), ("soap", 4, None)]
+    assert plan.cost_agorot == 5500
+
+
+def test_use_limit_covers_the_whole_deal_not_each_product():
+    shared = deal(price=15.0, max_uses=1)
+    offers = [soap(10.0, "a", [shared]), soap(10.0, "b", [shared])]
+
+    assert plan_purchase(eggs(4), offers).cost_agorot == 3500
+
+
+def test_no_stacking_each_unit_gets_one_deal():
+    # Two deals on the same soap: the planner picks per unit, never both on one unit.
+    offers = [soap(deals=[deal(price=15.0, pid="pair"), deal("percent_off", min_qty=1, rate=20, pid="pct")])]
+
+    plan = plan_purchase(eggs(3), offers)
+
+    assert plan.cost_agorot == 2300  # 2 for 15 + 1 at 8; stacking would give less
+    assert sum(i.quantity for i in plan.items) == 3
+
+
+def test_deals_apply_to_packaged_lines_by_pack():
+    offers = [Offer("m1", "milk 1 L", 7.0, False, "ml", 1000, (deal(price=12.0),)), milk(2000, 13.0)]
+
+    plan = plan_purchase(PackagedLine(item="milk", category="c", pack_size=2, unit="ליטר", count=1), offers)
+
+    assert lines_of(plan) == [("m1", 2, "p1")] and plan.surplus == 0
+
+
+def test_weighed_sale_price_is_per_kilo():
+    tomato = Offer("t", "עגבניה", 6.0, True, "g", 1000, (deal(min_qty=1, price=4.0),))
+
+    plan = plan_purchase(WeighedLine(item="tomato", category="c", kg=1.5), [tomato])
+
+    assert (plan.cost_agorot, plan.saving_agorot) == (600, 300)
+    assert plan.items[0].deal.promotion_id == "p1"
+
+
+def test_weighed_price_deal_needs_its_minimum_weight():
+    tomato = Offer("t", "עגבניה", 6.0, True, "g", 1000, (deal("weighed_price", min_qty=2, price=4.0),))
+
+    assert plan_purchase(WeighedLine(item="tomato", category="c", kg=1.5), [tomato]).cost_agorot == 900
+    assert plan_purchase(WeighedLine(item="tomato", category="c", kg=2), [tomato]).cost_agorot == 800
+
+
+def test_weighed_bundle_of_several_units_is_ignored():
+    tomato = Offer("t", "עגבניה", 6.0, True, "g", 1000, (deal(min_qty=2, price=10.0),))
+
+    assert plan_purchase(WeighedLine(item="tomato", category="c", kg=2), [tomato]).cost_agorot == 1200
+
+
+@pytest.mark.parametrize("seed", range(150))
+def test_deal_planner_matches_brute_force(seed):
+    import itertools
+    import random
+    rng = random.Random(seed)
+    deals = [deal(price=rng.randint(10, 30), min_qty=rng.choice([2, 3]), max_uses=rng.choice([None, 1, 2]), pid="b"),
+             deal("buy_x_get_y", min_qty=3, paid=2, max_uses=rng.choice([None, 1]), pid="x")]
+    offers = [soap(rng.randint(5, 15), name, rng.sample(deals, rng.randint(0, 2))) for name in ("a", "b")]
+    count = rng.randint(1, 7)
+
+    # Brute force: every split of the count between the products, and every number of uses of each deal.
+    best = None
+    for n_a in range(count + 1):
+        units = {"a": n_a, "b": count - n_a}
+        for uses in itertools.product(range(count + 1), repeat=len(deals)):
+            cost, left, ok = 0, dict(units), True
+            for d, n in zip(deals, uses):
+                if d.max_uses is not None and n > d.max_uses:
+                    ok = False
+                for _ in range(n):
+                    holders = [o for o in offers if d in o.deals and left[o.barcode] >= d.min_qty]
+                    if not holders:
+                        ok = False
+                        break
+                    o = min(holders, key=lambda o: o.price)
+                    left[o.barcode] -= d.min_qty
+                    cost += d.discounted_price * 100 if d.kind == "bundle" else o.price_agorot * d.paid_qty
+            if ok:
+                cost += sum(left[o.barcode] * o.price_agorot for o in offers)
+                best = cost if best is None else min(best, cost)
+
+    assert plan_purchase(eggs(count), offers).cost_agorot == best

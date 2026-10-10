@@ -1,6 +1,6 @@
-from typing import Optional
+from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # strict: no type coercion (e.g. "12.5" is not accepted as a price).
 # extra="ignore": the pipeline's dicts carry fields for several models at once.
@@ -49,3 +49,51 @@ class PriceRecordModel(BaseModel):
     branch_id: str = Field(min_length=1)
     price: float = Field(gt=0)
     date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+PROMOTION_KINDS = ("bundle", "percent_off", "buy_x_get_y", "weighed_price")
+
+
+class PromotionItemModel(BaseModel):
+    model_config = _STRICT
+
+    barcode: str = Field(min_length=1)
+    is_gift: bool = False
+
+
+class PromotionModel(BaseModel):
+    """
+    A chain's deal, normalized from its PromoFull file (src/pipeline/promotions.py):
+    - bundle:        min_qty units of the items for discounted_price in total
+                     (min_qty 1 = a sale price per unit)
+    - percent_off:   discount_rate percent off each unit, from min_qty units
+    - buy_x_get_y:   of every min_qty units, only paid_qty are paid for (2+1: 3, 2)
+    - weighed_price: discounted_price per kg, when buying at least min_qty kg
+    Deals that can't be decoded safely are kept with supported=False and the reason.
+    """
+    model_config = _STRICT
+
+    chain_id: str = Field(min_length=1)
+    branch_id: str = Field(min_length=1)
+    promotion_id: str = Field(min_length=1)
+    description: str
+    kind: Optional[str] = None
+    min_qty: Optional[float] = Field(default=None, gt=0)
+    discounted_price: Optional[float] = Field(default=None, ge=0)
+    discount_rate: Optional[float] = Field(default=None, gt=0, le=100)
+    paid_qty: Optional[int] = Field(default=None, ge=0)
+    # Times the deal can be used per order; None = unlimited.
+    max_uses: Optional[int] = Field(default=None, ge=1)
+    member_only: bool
+    starts_at: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+    ends_at: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+    supported: bool
+    unsupported_reason: str = ""
+    items: List[PromotionItemModel] = Field(min_length=1)
+
+    @field_validator("kind")
+    @classmethod
+    def _known_kind(cls, kind: Optional[str]) -> Optional[str]:
+        if kind is not None and kind not in PROMOTION_KINDS:
+            raise ValueError(f"unknown promotion kind {kind!r}")
+        return kind

@@ -363,3 +363,59 @@ def test_unknown_unit_or_missing_size_keeps_the_product_without_a_size():
 
     assert (unknown["unit"], unknown["pack_size"]) == ("", None)
     assert (zero["unit"], zero["pack_size"]) == ("", None)
+
+
+def test_snapshot_regex_matches_promotion_files_too():
+    pattern = re.compile(online_price_file_regex([RAMI_ONLINE, SHUFERSAL_ONLINE], DATES, prefixes=("PriceFull", "PromoFull")))
+
+    assert pattern.search("promofull7290058140886-039-202610010515.gz")
+    assert pattern.search("PromoFull7290027600007-002-413-20261001-034000.gz")
+    assert not pattern.search("Promo7290058140886-039-202610010515.gz")
+    assert not pattern.search("PromoFull7290058140886-001-001-20261001-001000.gz")
+
+
+def test_collect_latest_files_finds_the_newest_promotions_per_online_branch(tmp_path):
+    rami = tmp_path / "RamiLevy"
+    rami.mkdir()
+    for name in ["promofull7290058140886-039-202609300515.xml", "promofull7290058140886-039-202610010515.xml",
+                 "PromoFull7290058140886-001-001-20261001-001000.xml"]:
+        (rami / name).write_text("")
+
+    files = SupermarketDataPipeline(output_dir=str(tmp_path)).collect_latest_files([RAMI_ONLINE])
+
+    assert [os.path.basename(f) for f in files["promotions"]] == ["promofull7290058140886-039-202610010515.xml"]
+
+
+def test_run_pipeline_syncs_promotions_with_our_barcodes(tmp_path, monkeypatch):
+    from src.db.database import DatabaseManager
+    from tests.test_promotions import rami_row
+
+    rami = tmp_path / "RamiLevy"
+    rami.mkdir()
+    files = {
+        "Stores7290058140886-000-20261001-050500.xml": [store_row("039", "מרלוג אינטרנט", storetype="2")],
+        "pricefull7290058140886-039-202610010518.xml": [
+            rami_online_row(itemcode="7290016509830", itemprice="30.00"),
+            rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", itemprice="4.90"),
+        ],
+        "promofull7290058140886-039-202610010515.xml": [
+            rami_row(items=("7290016509830",)),
+            rami_row(description="עגבניה ב-3.90 לק\"ג", minqty="1", price="3.90", items=("100",)),
+            rami_row(coupon="1"),
+        ],
+    }
+    files["promofull7290058140886-039-202610010515.xml"][1]["promotionid"] = "2"
+    for name in files:
+        (rami / name).write_text("")
+    monkeypatch.setattr("src.pipeline.updater._read_rows", lambda chain, path: files[os.path.basename(path)])
+    monkeypatch.setattr(SupermarketDataPipeline, "_chain_for_path", lambda self, path: "RamiLevy")
+    pipeline = SupermarketDataPipeline(output_dir=str(tmp_path))
+    pipeline.target_chains = ["RamiLevy"]
+
+    with DatabaseManager(tmp_path / "shopping.db") as db:
+        result = pipeline.run_pipeline(db=db, download=False)
+        items = sorted(r[0] for r in db.conn.execute("SELECT barcode FROM promotion_items"))
+
+    assert (result["promotions_synced"]["039"].inserted, result["promotions_synced"]["039"].deleted) == (2, 0)
+    # The tomato's chain-internal code 100 is stored under our prefixed barcode.
+    assert items == ["7290016509830", "rami_levy_100"]

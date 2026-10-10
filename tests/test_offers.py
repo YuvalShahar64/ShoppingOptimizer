@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from src.db.database import DatabaseManager
-from src.db.models import BranchModel, PriceRecordModel, ProductModel
+from src.db.models import BranchModel, PriceRecordModel, ProductModel, PromotionItemModel, PromotionModel
 from src.optimizer.basket import CountedLine, PackagedLine, WeighedLine
 from src.optimizer.offers import REASONS, build_offers
 
@@ -146,3 +146,54 @@ def test_item_sold_only_by_stale_chains_is_reported(db):
                          today=datetime.date(2026, 10, 20))
 
     assert reasons(table) == {"עגבניה": "stale_data"}
+
+
+# --- Deals ----------------------------------------------------------------------
+
+def promotion(promotion_id, barcodes, branch=RAMI, price=12.0, member_only=False,
+              starts="2026-10-01T00:00", ends="2026-10-31T23:59", gift=()):
+    return PromotionModel(
+        chain_id=branch.chain_id, branch_id=branch.branch_id, promotion_id=promotion_id,
+        description=f"2 ב-{price:g}", kind="bundle", min_qty=2, discounted_price=price,
+        member_only=member_only, starts_at=starts, ends_at=ends, supported=True,
+        items=[PromotionItemModel(barcode=b, is_gift=b in gift) for b in barcodes],
+    )
+
+
+def with_deals(db, branch, *promotions):
+    db.sync_branch_promotions(branch, list(promotions), "2026-10-09")
+
+
+def test_active_deal_lowers_the_line_cost(db):
+    with_deals(db, RAMI, promotion("p1", ["tnuva"], price=12.0))
+
+    table = build_offers(db, [milk(brand="tnuva")], today=TODAY)
+
+    assert costs(table) == {"רמי לוי": 12.0, "שופרסל": 13.8}
+    assert table.lines[0].plans[RAMI.chain_id].items[0].deal.promotion_id == "p1"
+
+
+@pytest.mark.parametrize("deal", [
+    promotion("future", ["tnuva"], starts="2026-10-10T00:00"),
+    promotion("ended", ["tnuva"], ends="2026-10-08T23:59"),
+    promotion("members", ["tnuva"], member_only=True),
+    promotion("gift", ["tnuva"], gift=("tnuva",)),
+])
+def test_deals_that_dont_apply_today_are_ignored(db, deal):
+    with_deals(db, RAMI, deal)
+
+    assert costs(build_offers(db, [milk(brand="tnuva")], today=TODAY))["רמי לוי"] == 14.4
+
+
+def test_member_only_deals_apply_to_club_members(db, monkeypatch):
+    from src.config import settings
+    monkeypatch.setattr(settings.optimizer.delivery["RamiLevy"], "club_member", True)
+    with_deals(db, RAMI, promotion("members", ["tnuva"], member_only=True))
+
+    assert costs(build_offers(db, [milk(brand="tnuva")], today=TODAY))["רמי לוי"] == 12.0
+
+
+def test_a_chains_deal_never_applies_at_another_chain(db):
+    with_deals(db, RAMI, promotion("p1", ["tnuva"], price=10.0))
+
+    assert costs(build_offers(db, [milk(brand="tnuva")], today=TODAY))["שופרסל"] == 13.8

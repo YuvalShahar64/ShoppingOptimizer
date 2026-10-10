@@ -9,15 +9,20 @@ For each line, in order:
 3. their current prices at any chain                       -> else not_sold
 4. at chains whose prices are fresh                        -> else stale_data
 5. in a form the line can be bought in                     -> else unit_mismatch
+
+Each offer carries the chain's deals on that product that apply today: active
+on today's date, and member-only deals only where the configured club
+membership (optimizer.delivery.<chain>.club_member) says so.
 """
 import datetime
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from src.chains import LABELS_BY_CHAIN_ID
 from src.config import settings
 from src.db.database import DatabaseManager
 from src.optimizer.basket import BasketLine
-from src.optimizer.purchase import Offer, PurchasePlan, plan_purchase
+from src.optimizer.purchase import Deal, Offer, PurchasePlan, plan_purchase
 
 REASONS = {
     "no_match": "We couldn't find anything matching this item",
@@ -74,12 +79,13 @@ def build_offers(
     db: DatabaseManager, lines: List[BasketLine], today: Optional[datetime.date] = None
 ) -> OfferTable:
     """`today` defaults to this machine's date (the chains publish on Israel time)."""
-    chains = _chains(db, today or datetime.date.today())
+    today = today or datetime.date.today()
+    chains = _chains(db, today)
     fresh = {c.chain_id for c in chains if c.is_fresh}
     table = OfferTable(chains)
 
     for line in lines:
-        plans, reason = _plans_for(db, line, fresh)
+        plans, reason = _plans_for(db, line, fresh, today)
         if reason:
             table.unavailable.append(UnavailableItem(line, reason))
         else:
@@ -99,7 +105,7 @@ def _chains(db: DatabaseManager, today: datetime.date) -> List[Chain]:
     return chains
 
 
-def _plans_for(db: DatabaseManager, line: BasketLine, fresh: set) -> tuple:
+def _plans_for(db: DatabaseManager, line: BasketLine, fresh: set, today: datetime.date) -> tuple:
     products = db.find_products(category=line.category, barcodes=line.barcodes)
     if not products:
         return {}, "no_match"
@@ -114,11 +120,13 @@ def _plans_for(db: DatabaseManager, line: BasketLine, fresh: set) -> tuple:
     if not listings:
         return {}, "not_sold"
 
+    deals = _deals(db, [row["barcode"] for row in listings if row["chain_id"] in fresh], today)
     by_chain: Dict[str, List[Offer]] = {}
     for row in listings:
         if row["chain_id"] in fresh:
             by_chain.setdefault(row["chain_id"], []).append(Offer(
                 row["barcode"], row["name"], row["price"], bool(row["is_weighted"]), row["unit"], row["pack_size"],
+                deals.get((row["chain_id"], row["branch_id"], row["barcode"]), ()),
             ))
     if not by_chain:
         return {}, "stale_data"
@@ -131,6 +139,28 @@ def _plans_for(db: DatabaseManager, line: BasketLine, fresh: set) -> tuple:
     if not plans:
         return {}, "unit_mismatch"
     return plans, None
+
+
+def _deals(db: DatabaseManager, barcodes: List[str], today: datetime.date) -> Dict[tuple, tuple]:
+    """(chain_id, branch_id, barcode) -> the deals that apply today."""
+    day = today.isoformat()
+    deals: Dict[tuple, list] = {}
+    for row in db.promotions_for(sorted(set(barcodes))):
+        if not row["starts_at"][:10] <= day <= row["ends_at"][:10]:
+            continue
+        if row["member_only"] and not _is_member(row["chain_id"]):
+            continue
+        deals.setdefault((row["chain_id"], row["branch_id"], row["barcode"]), []).append(Deal(
+            row["promotion_id"], row["description"], row["kind"], row["min_qty"],
+            row["discounted_price"], row["discount_rate"], row["paid_qty"], row["max_uses"],
+        ))
+    return {key: tuple(found) for key, found in deals.items()}
+
+
+def _is_member(chain_id: str) -> bool:
+    label = LABELS_BY_CHAIN_ID.get(chain_id)
+    terms = settings.optimizer.delivery.get(label) if label else None
+    return bool(terms and terms.club_member)
 
 
 def _normalize_brand(brand: str) -> str:

@@ -7,7 +7,7 @@ import pytest
 from src.optimizer.basket import CountedLine
 from src.optimizer.core import DeliveryRules, delivery_rules, optimize, solve
 from src.optimizer.offers import Chain, LineOffers, OfferTable, UnavailableItem
-from src.optimizer.purchase import Offer, PlannedItem, PurchasePlan
+from src.optimizer.purchase import Deal, Offer, PlannedItem, PurchasePlan
 
 A, B, C = "rami", "shufersal", "victory"
 FEE = DeliveryRules(fee=3590)
@@ -174,12 +174,38 @@ def test_optimize_returns_the_basket_as_json():
     result = optimize(table_with(lines), {A: FEE, B: FEE})
 
     assert result["status"] == "success"
-    assert result["summary"] == {"chains_used": 1, "delivery_total": 35.9, "groceries_total": 28.0, "grand_total": 63.9}
+    assert result["summary"] == {"chains_used": 1, "delivery_total": 35.9, "groceries_total": 28.0, "grand_total": 63.9,
+                                 "deal_savings": 0.0}
     [chain] = result["chains"]
     assert (chain["chain_name"], chain["prices_date"], chain["free_delivery"]) == ("רמי לוי", "2026-10-09", False)
     assert chain["items"] == [{"item": "ביצים", "cost": 28.0, "notes": [],
                                "products": [{"barcode": "e", "name": "ביצים 12", "quantity": 2, "cost": 28.0}]}]
     json.dumps(result, ensure_ascii=False)
+
+
+def test_optimize_shows_the_deals_used_and_what_they_saved():
+    deal = Deal("p1", "2 ב-25", "bundle", 2, discounted_price=25.0)
+    offer = Offer("e", "ביצים 12", 14.0, False, "unit", 1, (deal,))
+    lines = [eggs_line(**{A: PurchasePlan([PlannedItem(offer, 2, 2500, deal, 300)], 2500)})]
+
+    result = optimize(table_with(lines), {A: FEE, B: FEE})
+
+    [chain] = result["chains"]
+    assert chain["items"][0]["products"] == [{"barcode": "e", "name": "ביצים 12", "quantity": 2, "cost": 25.0,
+                                              "deal": {"description": "2 ב-25", "saving": 3.0}}]
+    assert chain["deal_savings"] == 3.0 and result["summary"]["deal_savings"] == 3.0
+
+
+def test_optimize_warns_when_a_limited_deal_is_counted_on_two_lines():
+    deal = Deal("p1", "2 ב-25 עד פעם אחת", "bundle", 2, discounted_price=25.0, max_uses=1)
+    offer = Offer("e", "ביצים 12", 14.0, False, "unit", 1, (deal,))
+    deal_plan = PurchasePlan([PlannedItem(offer, 2, 2500, deal, 300)], 2500)
+    lines = [eggs_line(**{A: deal_plan}), eggs_line(**{A: deal_plan})]
+
+    result = optimize(table_with(lines), {A: FEE, B: FEE})
+
+    assert result["warnings"] == ["רמי לוי: the deal \"2 ב-25 עד פעם אחת\" is limited to 1 per order and was "
+                                  "counted on 2 lines; the total may be slightly low"]
 
 
 def test_optimize_reports_unavailable_items_as_partial():
@@ -223,3 +249,17 @@ def test_configured_delivery_rules_are_35_90_with_no_threshold_or_minimum():
         "7290058140886": DeliveryRules(fee=3590),
         "7290027600007": DeliveryRules(fee=3590),
     }
+
+
+def test_club_members_pay_the_member_delivery_fee(monkeypatch):
+    from src.config import settings
+    rami = settings.optimizer.delivery["RamiLevy"]
+    monkeypatch.setattr(rami, "club_member", True)
+
+    assert delivery_rules(["7290058140886"]) == {"7290058140886": DeliveryRules(fee=2990)}
+
+
+def test_member_fee_is_ignored_for_non_members():
+    from src.config import settings
+    assert settings.optimizer.delivery["RamiLevy"].club_member is False
+    assert delivery_rules(["7290058140886"])["7290058140886"].fee == 3590
