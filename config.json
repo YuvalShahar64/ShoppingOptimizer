@@ -11,6 +11,11 @@
     "min_snapshot_ratio": 0.5
   },
   "optimizer": {
-    "default_delivery_fee": 30.0
+    "weighed_step_kg": 0.5,
+    "max_price_age_days": 2,
+    "delivery": {
+      "RamiLevy": {"fee": 35.90, "free_delivery_threshold": null, "min_order": null, "club_member": false, "member_fee": 29.90},
+      "Shufersal": {"fee": 35.90, "free_delivery_threshold": null, "min_order": null, "club_member": false, "member_fee": null}
+    }
   }
 }

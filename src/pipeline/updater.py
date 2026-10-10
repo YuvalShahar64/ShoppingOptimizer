@@ -12,28 +12,21 @@ from il_supermarket_parsers.parser_factory import ParserFactory
 from il_supermarket_parsers.utils.loading_utils import DumpFile, file_name_to_components
 from pydantic import ValidationError
 
+from src.chains import CHAINS
 from src.config import settings
 from src.db.models import BranchModel, PriceRecordModel, ProductModel
 from src.db.database import DatabaseManager, SnapshotTooSmallError
+from src.pipeline.promotions import to_promotions
+from src.units import to_base
 
 logger = logging.getLogger(__name__)
 
 # Tunable settings (target chains, keywords, output folder, days of price files)
 # live in config.json. The constants below are facts about the published data
-# and the packages, not settings.
+# and the packages, not settings. The supported chains are in src/chains.py.
 
-# Every chain config.json may target: our chain label -> the enum name shared
-# by the scraper and parser packages.
-CHAIN_PACKAGE_NAMES = {
-    "RamiLevy": "RAMI_LEVY",
-    "Shufersal": "SHUFERSAL",
-}
-
-# Prefixed to chain-internal item codes so they cannot collide across chains.
-CHAIN_SLUGS = {
-    "RamiLevy": "rami_levy",
-    "Shufersal": "shufersal",
-}
+# Full-snapshot files downloaded per online branch: prices and promotions.
+SNAPSHOT_PREFIXES = ("PriceFull", "PromoFull")
 
 # V1 location strategy: each chain is priced by its single online fulfillment
 # branch. The Stores files mark it with StoreType 2 (online) or 3 (physical +
@@ -57,9 +50,9 @@ class SupermarketDataPipeline:
     def __init__(self, output_dir: Optional[str] = None):
         self.output_dir = output_dir or str(settings.scraper.output_path)
         self.target_chains = list(settings.scraper.target_chains)
-        unknown = [c for c in self.target_chains if c not in CHAIN_PACKAGE_NAMES]
+        unknown = [c for c in self.target_chains if c not in CHAINS]
         if unknown:
-            raise ValueError(f"Unsupported target_chains {unknown}; supported: {list(CHAIN_PACKAGE_NAMES)}")
+            raise ValueError(f"Unsupported target_chains {unknown}; supported: {list(CHAINS)}")
 
     def download_stores(self) -> List[str]:
         """
@@ -70,26 +63,30 @@ class SupermarketDataPipeline:
         self._scrape([FileTypesFilters.STORE_FILE.name])
         return self.collect_latest_files()["stores"]
 
-    def download_online_prices(self, online_branches: List[Dict[str, Any]]) -> List[str]:
+    def download_online_files(self, online_branches: List[Dict[str, Any]]) -> Dict[str, List[str]]:
         """
-        Downloads the recent 'PricesFull' XMLs of the online branches only. The
-        scraper matches file_name_regex against the chains' file listings before
-        downloading, so physical branches' and older files are never fetched.
-        Returns the newest PriceFull file per online branch, and deletes every
-        other PriceFull file from disk.
+        Downloads the recent 'PriceFull' and 'PromoFull' XMLs of the online
+        branches only. The scraper matches file_name_regex against the chains'
+        file listings before downloading, so physical branches' and older files
+        are never fetched. Returns the newest file of each kind per online
+        branch ({"prices": [...], "promotions": [...]}), and deletes every other
+        PriceFull and PromoFull file from disk.
         """
-        logger.info("Downloading online branches' prices data...")
+        logger.info("Downloading online branches' prices and promotions...")
         if not online_branches:
-            return []
+            return {"prices": [], "promotions": []}
         today = now_in_israel().date()
         dates = [today - datetime.timedelta(days=d) for d in range(settings.scraper.price_file_days)]
-        self._scrape([FileTypesFilters.PRICE_FULL_FILE.name], online_price_file_regex(online_branches, dates))
-        latest = self.collect_latest_files(online_branches)["prices"]
-        self.delete_price_files_except(latest)
-        return latest
+        self._scrape(
+            [FileTypesFilters.PRICE_FULL_FILE.name, FileTypesFilters.PROMO_FULL_FILE.name],
+            online_price_file_regex(online_branches, dates, prefixes=SNAPSHOT_PREFIXES),
+        )
+        latest = self.collect_latest_files(online_branches)
+        self.delete_price_files_except(latest["prices"] + latest["promotions"])
+        return {"prices": latest["prices"], "promotions": latest["promotions"]}
 
     def delete_price_files_except(self, keep: List[str]) -> None:
-        """Deletes PriceFull files that are superseded or not from an online branch."""
+        """Deletes PriceFull and PromoFull files that are superseded or not from an online branch."""
         keep_paths = {os.path.normcase(os.path.abspath(p)) for p in keep}
         for chain in self.target_chains:
             folder = os.path.join(self.output_dir, _dump_folder(chain))
@@ -97,7 +94,7 @@ class SupermarketDataPipeline:
                 continue
             for file_name in os.listdir(folder):
                 path = os.path.join(folder, file_name)
-                if not file_name.lower().startswith("pricefull"):
+                if not file_name.lower().startswith(tuple(p.lower() for p in SNAPSHOT_PREFIXES)):
                     continue
                 if os.path.normcase(os.path.abspath(path)) in keep_paths:
                     continue
@@ -107,13 +104,15 @@ class SupermarketDataPipeline:
     def collect_latest_files(self, online_branches: Optional[List[Dict[str, Any]]] = None) -> Dict[str, List[str]]:
         """
         Scans self.output_dir for the newest Stores file per chain and the newest
-        PriceFull file per branch, restricted to `online_branches` when given.
+        PriceFull and PromoFull files per branch, restricted to `online_branches`
+        when given.
         The scraper skips files it already has, so this also picks up files
         downloaded by earlier runs.
         """
         wanted = _branch_keys(online_branches) if online_branches is not None else None
         latest_stores: Dict[str, DumpFile] = {}
         latest_prices: Dict[tuple, DumpFile] = {}
+        latest_promotions: Dict[tuple, DumpFile] = {}
 
         for chain in self.target_chains:
             folder = os.path.join(self.output_dir, _dump_folder(chain))
@@ -132,17 +131,19 @@ class SupermarketDataPipeline:
                     current = latest_stores.get(chain)
                     if current is None or dump.extracted_date > current.extracted_date:
                         latest_stores[chain] = dump
-                elif dump.detected_filetype == FileTypesFilters.PRICE_FULL_FILE:
+                elif dump.detected_filetype in (FileTypesFilters.PRICE_FULL_FILE, FileTypesFilters.PROMO_FULL_FILE):
                     key = _branch_key(dump.extracted_chain_id, dump.extracted_store_number)
                     if wanted is not None and key not in wanted:
                         continue
-                    current = latest_prices.get(key)
+                    latest = latest_prices if dump.detected_filetype == FileTypesFilters.PRICE_FULL_FILE else latest_promotions
+                    current = latest.get(key)
                     if current is None or dump.extracted_date > current.extracted_date:
-                        latest_prices[key] = dump
+                        latest[key] = dump
 
         return {
             "stores": sorted(d.get_full_path for d in latest_stores.values()),
             "prices": sorted(d.get_full_path for d in latest_prices.values()),
+            "promotions": sorted(d.get_full_path for d in latest_promotions.values()),
         }
 
     def parse_stores(self, file_paths: List[str]) -> List[Dict[str, Any]]:
@@ -176,7 +177,9 @@ class SupermarketDataPipeline:
         """
         Uses il-supermarket-parser to parse the 'PricesFull' XMLs.
         Only files belonging to `online_branches` are parsed; others are skipped.
-        Must enforce V1 Architectural Decision: EXCLUDE private labels (מותג פרטי).
+        Store brands (מותג פרטי) are kept and marked with is_private_label: a
+        shopper asking for "milk" accepts any brand, so they compete like any
+        other product unless the shopper names a specific brand.
         Items with chain-internal codes (ItemType 0, e.g. weighed produce) are
         kept with a chain-prefixed barcode (e.g. "rami_levy_1022788"); the NLP
         phase matches them by canonical category instead of barcode.
@@ -187,8 +190,12 @@ class SupermarketDataPipeline:
             "branch_id": str,
             "price": float,
             "name": str,
+            "manufacturer": str,
             "is_private_label": bool,
             "is_universal_barcode": bool,
+            "is_weighted": bool,
+            "unit": str,
+            "pack_size": float | None,
             "date": str (YYYY-MM-DD)
         }
         """
@@ -226,10 +233,12 @@ class SupermarketDataPipeline:
         """
         if download:
             online_branches = self.parse_stores(self.download_stores())
-            price_files = self.download_online_prices(online_branches)
+            files = self.download_online_files(online_branches)
         else:
             online_branches = self.parse_stores(self.collect_latest_files()["stores"])
-            price_files = self.collect_latest_files(online_branches)["prices"]
+            files = self.collect_latest_files(online_branches)
+        price_files = files["prices"]
+        promotion_files = {_file_branch_key(path): path for path in files["promotions"]}
 
         branches = {
             _branch_key(b["chain_id"], b["branch_id"]): BranchModel.model_validate(b) for b in online_branches
@@ -237,6 +246,7 @@ class SupermarketDataPipeline:
         owns_db = db is None
         db = db or DatabaseManager()
         synced: Dict[str, Any] = {}
+        promotions_synced: Dict[str, Any] = {}
         try:
             db.upsert_branches(list(branches.values()))
             for path in price_files:
@@ -251,16 +261,55 @@ class SupermarketDataPipeline:
                     logger.error("Not syncing %s: %s", path, error)
                     synced[branch.branch_id] = error
                 logger.info("%s: %s", branch.branch_name, synced[branch.branch_id])
+
+                promotion_file = promotion_files.get(_branch_key(branch.chain_id, branch.branch_id))
+                if promotion_file:
+                    promotions_synced[branch.branch_id] = self._sync_promotions(
+                        db, branch, promotion_file, {p.barcode for p in prices}
+                    )
+                    logger.info("%s promotions: %s", branch.branch_name, promotions_synced[branch.branch_id])
         finally:
             if owns_db:
                 db.close()
 
         logger.info("Pipeline execution complete.")
-        return {"online_branches": online_branches, "synced": synced}
+        return {"online_branches": online_branches, "synced": synced, "promotions_synced": promotions_synced}
+
+    def parse_promotions(self, path: str, branch: BranchModel, known_barcodes: set) -> tuple:
+        """
+        The deals in one branch's PromoFull file, and how many rows were skipped
+        and why. Item codes are translated to our barcodes with the branch's
+        current price list (chain-internal codes carry a chain prefix there).
+        """
+        chain = self._chain_for_path(path)
+        slug = CHAINS[chain].slug
+
+        def resolve(code: str) -> str:
+            if code in known_barcodes:
+                return code
+            prefixed = f"{slug}_{code}"
+            return prefixed if prefixed in known_barcodes else code
+
+        snapshot_date = file_name_to_components(os.path.dirname(path), os.path.basename(path)).extracted_date
+        return to_promotions(
+            _read_rows(chain, path), chain, branch.chain_id, branch.branch_id,
+            snapshot_date.strftime("%Y-%m-%d"), resolve,
+        )
+
+    def _sync_promotions(self, db: DatabaseManager, branch: BranchModel, path: str, known_barcodes: set):
+        promotions, skipped = self.parse_promotions(path, branch, known_barcodes)
+        if skipped:
+            logger.info("%s: skipped promotions %s", branch.branch_name, skipped)
+        snapshot_date = file_name_to_components(os.path.dirname(path), os.path.basename(path)).extracted_date
+        try:
+            return db.sync_branch_promotions(branch, promotions, snapshot_date.strftime("%Y-%m-%d"))
+        except SnapshotTooSmallError as error:
+            logger.error("Not syncing %s: %s", path, error)
+            return error
 
     def _scrape(self, files_types: List[str], file_name_regex: Optional[str] = None) -> None:
         task = ScarpingTask(
-            enabled_scrapers=[CHAIN_PACKAGE_NAMES[c] for c in self.target_chains],
+            enabled_scrapers=[CHAINS[c].package_name for c in self.target_chains],
             files_types=files_types,
             file_name_regex=file_name_regex,
             multiprocessing=len(self.target_chains),
@@ -303,7 +352,9 @@ def select_online_branch(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
     return best
 
 
-def online_price_file_regex(online_branches: List[Dict[str, Any]], dates: List[datetime.date]) -> str:
+def online_price_file_regex(
+    online_branches: List[Dict[str, Any]], dates: List[datetime.date], prefixes: tuple = ("PriceFull",)
+) -> str:
     # Chains name files either PriceFull<chain>-<sub_chain>-<store>-<date>-<time>
     # (Shufersal) or pricefull<chain>-<store>-<datetime> (Rami Levy), with the
     # store id zero-padded to a varying width. Requiring the date right after the
@@ -313,7 +364,12 @@ def online_price_file_regex(online_branches: List[Dict[str, Any]], dates: List[d
         rf"{re.escape(b['chain_id'])}-(?:\d+-)?0*{int(b['branch_id'])}-(?:{date_pattern})"
         for b in online_branches
     ]
-    return rf"(?i)^PriceFull(?:{'|'.join(alternatives)})"
+    return rf"(?i)^(?:{'|'.join(prefixes)})(?:{'|'.join(alternatives)})"
+
+
+def _file_branch_key(path: str) -> tuple:
+    dump = file_name_to_components(os.path.dirname(path), os.path.basename(path))
+    return _branch_key(dump.extracted_chain_id, dump.extracted_store_number)
 
 
 def to_models(branches: List[Dict[str, Any]], prices: List[Dict[str, Any]]) -> tuple:
@@ -353,10 +409,7 @@ def store_row_to_record(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[Dict[str, Any]]:
-    """Maps a parsed PriceFull row to our schema, or None if the row is excluded."""
-    if is_private_label(row):
-        return None
-
+    """Maps a parsed PriceFull row to our schema, or None if the row is unusable."""
     code = _text(row.get("itemcode"))
     name = _first_text(row, NAME_FIELDS)
     is_universal = is_universal_barcode(row, code)
@@ -368,15 +421,36 @@ def price_row_to_record(row: Dict[str, Any], chain: str, date: str) -> Optional[
         return None
 
     return {
-        "barcode": code if is_universal else f"{CHAIN_SLUGS[chain]}_{code}",
+        "barcode": code if is_universal else f"{CHAINS[chain].slug}_{code}",
         "chain_id": _text(row.get("chainid")),
         "branch_id": _text(row.get("storeid")),
         "price": price,
         "name": name,
-        "is_private_label": False,
+        "manufacturer": _first_text(row, MANUFACTURER_FIELDS),
+        "is_private_label": is_private_label(row),
         "is_universal_barcode": is_universal,
+        **pack_details(row),
         "date": date,
     }
+
+
+def pack_details(row: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    What one price buys, in base units (see src/units.py): a weighed item's
+    price is per 1 kg, so its pack is 1000 g; a 1 L carton is 1000 ml; items
+    counted in packages are "unit". Unknown units or sizes give unit "" and
+    pack_size None, so the product can still be bought per package.
+    """
+    is_weighted = _text(row.get("bisweighted")) == "1"
+    try:
+        quantity = float(_text(row.get("quantity")))
+    except ValueError:
+        quantity = 0.0
+    converted = to_base(quantity, _text(row.get("unitqty"))) if quantity > 0 else None
+    if converted is None:
+        return {"is_weighted": is_weighted, "unit": "", "pack_size": None}
+    unit, pack_size = converted
+    return {"is_weighted": is_weighted, "unit": unit, "pack_size": pack_size}
 
 
 def is_universal_barcode(row: Dict[str, Any], code: str) -> bool:
@@ -406,12 +480,12 @@ def _branch_keys(branches: List[Dict[str, Any]]) -> set:
 
 
 def _dump_folder(chain: str) -> str:
-    return DumpFolderNames[CHAIN_PACKAGE_NAMES[chain]].value
+    return DumpFolderNames[CHAINS[chain].package_name].value
 
 
 def _read_rows(chain: str, path: str) -> List[Dict[str, Any]]:
     dump = file_name_to_components(os.path.dirname(path), os.path.basename(path))
-    converter = ParserFactory[CHAIN_PACKAGE_NAMES[chain]].value()
+    converter = ParserFactory[CHAINS[chain].package_name].value()
 
     async def collect():
         return [row async for row in converter.read(dump)]
@@ -439,3 +513,5 @@ if __name__ == "__main__":
     for branch in result["online_branches"]:
         outcome = result["synced"].get(branch["branch_id"], "no price file")
         print(f"{branch['chain_name']} | {branch['branch_name']} (branch {branch['branch_id']}): {outcome}")
+        promotions = result["promotions_synced"].get(branch["branch_id"], "no promotions file")
+        print(f"    promotions: {promotions}")

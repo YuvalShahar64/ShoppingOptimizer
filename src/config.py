@@ -6,10 +6,10 @@ Loads config.json and .env from the project root once, on first import.
 """
 import json
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config.json"
@@ -57,10 +57,33 @@ def _resolve(path: str) -> Path:
     return resolved if resolved.is_absolute() else PROJECT_ROOT / resolved
 
 
+class DeliverySettings(BaseModel):
+    """A chain's online delivery terms, in NIS. These aren't in the chains'
+    published files, so they're entered by hand from the chains' sites."""
+    model_config = _SECTION
+
+    fee: float = Field(ge=0)
+    # Delivery is free when the chain's subtotal reaches this; null = never free.
+    free_delivery_threshold: Optional[float] = Field(gt=0)
+    # A chain can only be used if its subtotal reaches this; null = no minimum.
+    min_order: Optional[float] = Field(ge=0)
+    # Whether you belong to the chain's club (Rami Levy's means paying with its
+    # credit card). Members get the chain's member-only promotions and member_fee.
+    club_member: bool
+    # Delivery fee for club members, if the chain offers one; null = same as fee.
+    member_fee: Optional[float] = Field(ge=0)
+
+
 class OptimizerSettings(BaseModel):
     model_config = _SECTION
 
-    default_delivery_fee: float = Field(ge=0)
+    # Keyed by chain label (src/chains.py), e.g. "RamiLevy".
+    delivery: Dict[str, DeliverySettings]
+    # Online stores sell weighed items in fixed steps; requested weights must be a multiple.
+    weighed_step_kg: float = Field(gt=0)
+    # A chain's prices are used only if its latest snapshot is from the last
+    # this-many days (2: today's or yesterday's file); older chains are left out.
+    max_price_age_days: int = Field(ge=1)
 
 
 class Settings(BaseModel):
@@ -69,6 +92,13 @@ class Settings(BaseModel):
     scraper: ScraperSettings
     database: DatabaseSettings
     optimizer: OptimizerSettings
+
+    @model_validator(mode="after")
+    def _delivery_for_every_target_chain(self):
+        missing = set(self.scraper.target_chains) - set(self.optimizer.delivery)
+        if missing:
+            raise ValueError(f"optimizer.delivery has no entry for target chains {sorted(missing)}")
+        return self
 
 
 def load_settings(path: Path = CONFIG_PATH) -> Settings:

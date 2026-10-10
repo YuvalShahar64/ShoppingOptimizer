@@ -28,8 +28,9 @@ def snapshot(branch, items, date="2026-10-01"):
     products, prices = [], []
     for barcode, value in items.items():
         price, name = value if isinstance(value, tuple) else (value, f"item {barcode}")
-        products.append(ProductModel(barcode=barcode, name=name, is_private_label=False,
-                                     is_universal_barcode=not barcode.startswith("rami_levy_")))
+        products.append(ProductModel(barcode=barcode, name=name, manufacturer="יצרן", is_private_label=False,
+                                     is_universal_barcode=not barcode.startswith("rami_levy_"),
+                                     is_weighted=False, unit="unit", pack_size=1.0))
         prices.append(PriceRecordModel(barcode=barcode, chain_id=branch.chain_id,
                                        branch_id=branch.branch_id, price=price, date=date))
     return products, prices
@@ -294,3 +295,23 @@ def test_owner_still_selling_at_another_branch_keeps_the_name(db):
 
     assert result.names_handed_over == 0
     assert owner(db, "7290004131074")[0] == RAMI.chain_id
+
+
+def test_store_brands_are_stored_and_marked(db):
+    products, prices = snapshot(RAMI, {"7290000000017": (5.9, "חלב 3% רמי לוי")})
+    products = [products[0].model_copy(update={"is_private_label": True, "manufacturer": "רמי לוי"})]
+
+    db.sync_branch(RAMI, products, prices, "2026-10-01")
+
+    row = db.conn.execute("SELECT is_private_label, manufacturer FROM products").fetchone()
+    assert (row["is_private_label"], row["manufacturer"]) == (1, "רמי לוי")
+
+
+def test_nlp_assigned_brand_and_category_survive_resync(db):
+    sync(db, RAMI, {"7290004131074": (6.0, "חלב תנובה 3%")})
+    db.conn.execute("UPDATE products SET brand = 'tnuva', canonical_category = 'milk_3pct_1l'")
+
+    sync(db, RAMI, {"7290004131074": (6.4, "חלב תנובה 3% 1 ל")}, date="2026-10-02")
+
+    row = db.conn.execute("SELECT name, brand, canonical_category FROM products").fetchone()
+    assert (row["name"], row["brand"], row["canonical_category"]) == ("חלב תנובה 3% 1 ל", "tnuva", "milk_3pct_1l")

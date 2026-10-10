@@ -26,6 +26,9 @@ def price_row(**overrides):
         "manufacturename": "יפאורה",
         "chainid": "7290058140886",
         "storeid": "001",
+        "bisweighted": "0",
+        "quantity": "1320",
+        "unitqty": 'מ"ל',
     }
     row.update(overrides)
     return row
@@ -57,28 +60,34 @@ def test_price_row_maps_to_schema():
         "branch_id": "001",
         "price": 12.5,
         "name": "רביעיית פחיות שוופס",
+        "manufacturer": "יפאורה",
         "is_private_label": False,
         "is_universal_barcode": True,
+        "is_weighted": False,
+        "unit": "ml",
+        "pack_size": 1320.0,
         "date": "2026-10-01",
     }
 
 
-def test_private_label_by_manufacturer_is_excluded():
+def test_store_brand_by_manufacturer_is_kept_and_marked():
     row = price_row(itemname="אפונה 1 ק\"ג", manufacturename="רמי לוי")
 
+    record = price_row_to_record(row, "RamiLevy", "2026-10-01")
+
     assert is_private_label(row)
-    assert price_row_to_record(row, "RamiLevy", "2026-10-01") is None
+    assert (record["is_private_label"], record["manufacturer"]) == (True, "רמי לוי")
 
 
-def test_private_label_by_item_name_is_excluded():
+def test_store_brand_by_item_name_is_kept_and_marked():
     row = price_row(itemname="חלה קלועה 500 גרם שופרסל", manufacturename="---")
 
-    assert price_row_to_record(row, "Shufersal", "2026-10-01") is None
+    assert price_row_to_record(row, "Shufersal", "2026-10-01")["is_private_label"] is True
 
 
 def test_any_configured_chain_brand_is_a_private_label():
     # private_label_keywords is one list for all chains, so a Shufersal-branded
-    # item is excluded wherever it is sold.
+    # item is marked wherever it is sold.
     row = price_row(itemname="חלה קלועה שופרסל")
 
     assert is_private_label(row)
@@ -248,7 +257,8 @@ def rami_online_row(**overrides):
 
 def test_alternate_tag_spellings_supply_name_and_private_label_check():
     assert price_row_to_record(rami_online_row(), "RamiLevy", "2026-10-01")["name"] == "רביעיית פחיות שוופס"
-    assert price_row_to_record(rami_online_row(manufacturername="רמי לוי"), "RamiLevy", "2026-10-01") is None
+    store_brand = price_row_to_record(rami_online_row(manufacturername="רמי לוי"), "RamiLevy", "2026-10-01")
+    assert (store_brand["manufacturer"], store_brand["is_private_label"]) == ("רמי לוי", True)
 
 
 def test_row_without_a_name_is_excluded():
@@ -329,3 +339,83 @@ def test_run_pipeline_syncs_each_branch_and_removes_stale_prices(tmp_path, monke
         "rami_levy_100": (4.9, "2026-10-01"),
         "7290000000048": (7.0, "2026-10-02"),
     }
+
+
+def test_weighed_item_is_priced_per_kilo():
+    row = rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", quantity="1", unitqty='ק"ג')
+
+    record = price_row_to_record(row, "RamiLevy", "2026-10-01")
+
+    assert (record["is_weighted"], record["unit"], record["pack_size"]) == (True, "g", 1000.0)
+
+
+def test_pack_size_is_converted_to_base_units_across_spellings():
+    shufersal = price_row_to_record(price_row(quantity="1.00", unitqty="ליטר"), "Shufersal", "2026-10-01")
+    rami = price_row_to_record(price_row(quantity="340", unitqty="גרם"), "RamiLevy", "2026-10-01")
+
+    assert (shufersal["unit"], shufersal["pack_size"]) == ("ml", 1000.0)
+    assert (rami["unit"], rami["pack_size"]) == ("g", 340.0)
+
+
+def test_unknown_unit_or_missing_size_keeps_the_product_without_a_size():
+    unknown = price_row_to_record(price_row(unitqty="קרטון"), "RamiLevy", "2026-10-01")
+    zero = price_row_to_record(price_row(quantity="0.00"), "RamiLevy", "2026-10-01")
+
+    assert (unknown["unit"], unknown["pack_size"]) == ("", None)
+    assert (zero["unit"], zero["pack_size"]) == ("", None)
+
+
+def test_snapshot_regex_matches_promotion_files_too():
+    pattern = re.compile(online_price_file_regex([RAMI_ONLINE, SHUFERSAL_ONLINE], DATES, prefixes=("PriceFull", "PromoFull")))
+
+    assert pattern.search("promofull7290058140886-039-202610010515.gz")
+    assert pattern.search("PromoFull7290027600007-002-413-20261001-034000.gz")
+    assert not pattern.search("Promo7290058140886-039-202610010515.gz")
+    assert not pattern.search("PromoFull7290058140886-001-001-20261001-001000.gz")
+
+
+def test_collect_latest_files_finds_the_newest_promotions_per_online_branch(tmp_path):
+    rami = tmp_path / "RamiLevy"
+    rami.mkdir()
+    for name in ["promofull7290058140886-039-202609300515.xml", "promofull7290058140886-039-202610010515.xml",
+                 "PromoFull7290058140886-001-001-20261001-001000.xml"]:
+        (rami / name).write_text("")
+
+    files = SupermarketDataPipeline(output_dir=str(tmp_path)).collect_latest_files([RAMI_ONLINE])
+
+    assert [os.path.basename(f) for f in files["promotions"]] == ["promofull7290058140886-039-202610010515.xml"]
+
+
+def test_run_pipeline_syncs_promotions_with_our_barcodes(tmp_path, monkeypatch):
+    from src.db.database import DatabaseManager
+    from tests.test_promotions import rami_row
+
+    rami = tmp_path / "RamiLevy"
+    rami.mkdir()
+    files = {
+        "Stores7290058140886-000-20261001-050500.xml": [store_row("039", "מרלוג אינטרנט", storetype="2")],
+        "pricefull7290058140886-039-202610010518.xml": [
+            rami_online_row(itemcode="7290016509830", itemprice="30.00"),
+            rami_online_row(itemcode="100", itemnm="עגבניה", bisweighted="1", itemprice="4.90"),
+        ],
+        "promofull7290058140886-039-202610010515.xml": [
+            rami_row(items=("7290016509830",)),
+            rami_row(description="עגבניה ב-3.90 לק\"ג", minqty="1", price="3.90", items=("100",)),
+            rami_row(coupon="1"),
+        ],
+    }
+    files["promofull7290058140886-039-202610010515.xml"][1]["promotionid"] = "2"
+    for name in files:
+        (rami / name).write_text("")
+    monkeypatch.setattr("src.pipeline.updater._read_rows", lambda chain, path: files[os.path.basename(path)])
+    monkeypatch.setattr(SupermarketDataPipeline, "_chain_for_path", lambda self, path: "RamiLevy")
+    pipeline = SupermarketDataPipeline(output_dir=str(tmp_path))
+    pipeline.target_chains = ["RamiLevy"]
+
+    with DatabaseManager(tmp_path / "shopping.db") as db:
+        result = pipeline.run_pipeline(db=db, download=False)
+        items = sorted(r[0] for r in db.conn.execute("SELECT barcode FROM promotion_items"))
+
+    assert (result["promotions_synced"]["039"].inserted, result["promotions_synced"]["039"].deleted) == (2, 0)
+    # The tomato's chain-internal code 100 is stored under our prefixed barcode.
+    assert items == ["7290016509830", "rami_levy_100"]

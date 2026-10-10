@@ -1,37 +1,37 @@
 # Open Problems & Features
-**Last Updated:** September 2026
+**Last Updated:** October 2026
 
 ## 1. The Checkout Experience (Post-MVP)
 *   *Current State:* The bot outputs a JSON payload.
 *   *Future Target:* Generate direct deep-links to prepopulated supermarket carts, or use browser automation (like Playwright) to actively inject the basket into the user's logged-in supermarket accounts.
 
 ## 2. Private Label Resolution
-*   *Problem:* Excluding private labels drops a massive vector for cost-saving (e.g., Rami Levy pasta is cheaper than Osem). However, private labels do not share barcodes. 
-*   *Requirement:* We will eventually need a vector database or an LLM-based entity-matching pipeline to confidently equate "Shufersal 3% Milk" with "Tara 3% Milk".
+*   *Status:* Planned. Store brands are now stored and marked (`is_private_label`) instead of excluded, and compete as normal candidates unless the shopper names another brand. Because they don't share barcodes, they are matched across chains through the NLP-assigned `canonical_category` (see ARCHITECTURE_DECISIONS.md, section 5).
+*   *Remaining risk:* Matching quality depends on categorization: a store brand assigned the wrong category is compared against the wrong products. Store brands whose name doesn't mention the chain aren't recognized as store brands; that only affects the "brand" filter, not their price competition.
 
 ## 3. Delivery Polygon Accuracy
 *   *Problem:* City-level matching will yield false positives (e.g., a branch might deliver to North Tel Aviv but not Jaffa). 
 *   *Requirement:* Map actual delivery polygons or build an automated checker that pings the supermarket's internal address-validation API.
 
 ## 4. Dynamic Delivery Fees & Minimums
-*   *Problem:* V1 assumes a flat 30 NIS fee. Realistically, supermarkets offer free delivery above certain thresholds (e.g., 750 NIS) or have minimum order requirements (e.g., cannot checkout under 200 NIS). 
-*   *Requirement:* The optimization algorithm needs a constraint engine to handle conditional delivery math and invalid cart states.
+*   *Status:* Solved. Each chain has its own fee, free-delivery threshold, minimum order and club member fee (`optimizer.delivery` in `config.json`), and the exact solver handles them. Remaining: the values are set by hand (currently 35.90 NIS for both chains, no threshold or minimum); the chains don't publish them in their files, and real fees can depend on the delivery slot.
 
 ## 5. Out of Stock / Substitutions
-*   *Problem:* If an item is universally out of stock, V1's "Infinity" pricing will cause the algorithm to fail. 
-*   *Requirement:* Implement a fallback mechanism where the LLM suggests an alternative (e.g., 1L milk instead of 2L) and re-runs the pricing matrix.
+*   *Partly solved:* An item no chain can serve no longer breaks the optimization: it is left out and reported with the reason, and the rest of the list is optimized. A missing pack size is made up from other sizes (2 x 1 L for 2 L).
+*   *Still open:* Suggesting a real substitute (another product type, when the item is missing altogether) through the NLP layer.
 
 ## 6. Promotions & Club Prices
 *   *Problem:* V1 prices every item at its regular shelf price. Chains also publish promotion files (multi-buy deals like "2 for 20 NIS", percentage discounts, club-member prices), which are often where the real savings are.
 *   *Requirement:* Ingest the promo files and let the optimizer apply deals per store, including deals that only trigger at certain quantities or basket values.
+*   *Status:* Mostly solved. PromoFull files are ingested (src/pipeline/promotions.py) and the purchase planner applies bundles, "2+1", percent-off and per-kg deals within each list line, with use limits, dates and club membership (`optimizer.delivery.<chain>.club_member`). There are no separate club prices in the files; club deals are promotions restricted to a club. Still open:
+    *   *Deals across lines:* a deal on several products ("any 2 Persil gels for 55") is applied only when one line buys enough of it. Two lines with one Persil each don't get it, so a total can come out slightly high, never low. A deal with a use limit that two lines both count on is reported as a warning (the total may then be slightly low).
+    *   *Unsupported deal shapes:* basket-total discounts, minimum-purchase deals, "buy from group A, get B discounted", and deals whose description doesn't match their numbers are stored with the reason but not applied.
 
 ## 7. Item Quantities
-*   *Problem:* The optimizer treats each list entry as a single unit. "3 x milk" can only be expressed by repeating the item, and quantity-based promotions cannot be modeled.
-*   *Requirement:* Carry an explicit quantity per item from the NLP layer through to the optimizer and the JSON output.
+*   *Status:* Solved in the optimizer. Basket lines carry a kind and an amount (kilos, pack size x count, or packages; `src/optimizer/basket.py`), and quantity deals use them. Remaining: the NLP layer must produce these lines from free text (ARCHITECTURE_DECISIONS.md, section 5).
 
 ## 8. Search Scalability
-*   *Problem:* The combinatorial search evaluates 2^K - 1 store combinations. This is trivial for K ≤ 8 chains, but infeasible if stores become individual branches (dozens per city) and prices are compared per branch.
-*   *Requirement:* Either keep K small (one branch per chain per city) or replace brute force with an integer-programming or pruned search.
+*   *Status:* Solved. The brute-force search was replaced by an exact integer program (scipy / HiGHS), which solves a 70-line list across both chains in milliseconds and scales to many more stores.
 
 ## 9. Expand Chain Coverage
 *   *Current State:* V1 ingests only Shufersal and Rami Levy, the two chains whose dedicated online branch publishes its own price files.
