@@ -1,0 +1,8 @@
+[
+  {"kind": "weighed", "item": "עגבניות", "barcodes": ["rami_levy_100", "shufersal_7290000000022"], "kg": 1.5},
+  {"kind": "packaged", "item": "חלב תנובה 3%", "barcodes": ["7290000042503"], "pack_size": 1, "unit": "ליטר", "count": 2},
+  {"kind": "counted", "item": "ביצים L", "barcodes": ["7290001201589"], "count": 2},
+  {"kind": "counted", "item": "קוטג' 5%", "barcodes": ["7290000041445"], "count": 3},
+  {"kind": "packaged", "item": "ספגטי", "barcodes": ["7290000060880"], "pack_size": 500, "unit": "גרם", "count": 2},
+  {"kind": "counted", "item": "קוויאר", "barcodes": ["not_a_real_barcode"], "count": 1}
+]

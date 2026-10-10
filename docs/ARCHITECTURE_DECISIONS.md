@@ -3,8 +3,10 @@
 **Project Objective:** A CLI-based shopping bot that ingests a free-text grocery list, and outputs the mathematically cheapest basket-split across Israeli supermarkets in JSON format.
 
 ## 1. Interfaces
-*   **Input:** Command-line arguments (`argv`). Expects a single argument: `--list` (a comma-separated string of free-text grocery items).
-*   **Output:** Standardized JSON to `stdout` containing the optimal split. It must detail which items go to which supermarket, the subtotal per supermarket, the delivery fees applied, and the grand total.
+*   **Input:** Command-line arguments (`argv`), exactly one of:
+    *   `--list`: a comma-separated string of free-text grocery items. It needs the NLP layer (section 5), which turns it into basket lines; until then it is refused.
+    *   `--basket`: a JSON file of basket lines (`src/optimizer/basket.py`), the same format the NLP layer will produce. It runs the optimizer without the NLP layer, and stays useful for testing.
+*   **Output:** Standardized JSON to `stdout` containing the optimal split: which items go to which supermarket, the products and quantities (`kg` or `packages`) with their regular unit price, cost and any deal used, the subtotal and deal savings per supermarket, the delivery fees applied, the grand total, the items that couldn't be bought (with the reason) and warnings. Errors go to `stderr`; exit code 0 for a result, 1 for an `error` result, 2 for bad input.
 
 ## 2. Data Pipeline
 *   **Scraping:** Utilize the `OpenIsraeliSupermarkets/israeli-supermarket-scarpers` package to bypass supermarket server instability.

@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from src.optimizer.basket import CountedLine
+from src.optimizer.basket import CountedLine, WeighedLine
 from src.optimizer.core import DeliveryRules, delivery_rules, optimize, solve
 from src.optimizer.offers import Chain, LineOffers, OfferTable, UnavailableItem
 from src.optimizer.purchase import Deal, Offer, PlannedItem, PurchasePlan
@@ -179,7 +179,8 @@ def test_optimize_returns_the_basket_as_json():
     [chain] = result["chains"]
     assert (chain["chain_name"], chain["prices_date"], chain["free_delivery"]) == ("רמי לוי", "2026-10-09", False)
     assert chain["items"] == [{"item": "ביצים", "cost": 28.0, "notes": [],
-                               "products": [{"barcode": "e", "name": "ביצים 12", "quantity": 2, "cost": 28.0}]}]
+                               "products": [{"barcode": "e", "name": "ביצים 12", "quantity": 2, "quantity_unit": "packages",
+                                             "unit_price": 14.0, "cost": 28.0}]}]
     json.dumps(result, ensure_ascii=False)
 
 
@@ -191,9 +192,30 @@ def test_optimize_shows_the_deals_used_and_what_they_saved():
     result = optimize(table_with(lines), {A: FEE, B: FEE})
 
     [chain] = result["chains"]
-    assert chain["items"][0]["products"] == [{"barcode": "e", "name": "ביצים 12", "quantity": 2, "cost": 25.0,
+    assert chain["items"][0]["products"] == [{"barcode": "e", "name": "ביצים 12", "quantity": 2,
+                                              "quantity_unit": "packages", "unit_price": 14.0, "cost": 25.0,
                                               "deal": {"description": "2 ב-25", "saving": 3.0}}]
     assert chain["deal_savings"] == 3.0 and result["summary"]["deal_savings"] == 3.0
+
+
+def test_weighed_products_show_kilos_and_the_price_per_kilo():
+    tomato = Offer("t", "עגבניה", 4.9, True, "g", 1000)
+    lines = [LineOffers(WeighedLine(item="עגבניות", category="tomato", kg=1.5),
+                        {A: PurchasePlan([PlannedItem(tomato, 1.5, 735)], 735)})]
+
+    [product] = optimize(table_with(lines), {A: FEE, B: FEE})["chains"][0]["items"][0]["products"]
+
+    assert (product["quantity"], product["quantity_unit"], product["unit_price"]) == (1.5, "kg", 4.9)
+
+
+def test_a_deals_limit_per_order_is_shown():
+    deal = Deal("p1", "טונה ב-7.90", "bundle", 1, discounted_price=7.9, max_uses=2)
+    offer = Offer("t", "טונה", 12.7, False, "unit", 1, (deal,))
+    lines = [eggs_line(**{A: PurchasePlan([PlannedItem(offer, 2, 1580, deal, 960)], 1580)})]
+
+    [product] = optimize(table_with(lines), {A: FEE, B: FEE})["chains"][0]["items"][0]["products"]
+
+    assert product["deal"] == {"description": "טונה ב-7.90", "saving": 9.6, "limit_per_order": 2}
 
 
 def test_optimize_warns_when_a_limited_deal_is_counted_on_two_lines():

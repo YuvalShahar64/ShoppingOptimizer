@@ -223,10 +223,21 @@ def _line_result(line_offers, plan) -> Dict[str, Any]:
 
 
 def _product_result(item) -> Dict[str, Any]:
-    result = {"barcode": item.offer.barcode, "name": item.offer.name, "quantity": item.quantity,
-              "cost": _nis(item.cost_agorot)}
+    offer = item.offer
+    weighed = offer.is_weighted
+    result = {
+        "barcode": offer.barcode,
+        "name": offer.name,
+        "quantity": item.quantity,
+        "quantity_unit": "kg" if weighed else "packages",
+        # The regular shelf price: per kg for weighed products (priced per pack_size grams), else per package.
+        "unit_price": round(offer.price * 1000 / offer.pack_size, 2) if weighed else offer.price,
+        "cost": _nis(item.cost_agorot),
+    }
     if item.deal is not None:
         result["deal"] = {"description": item.deal.description, "saving": _nis(item.saving_agorot)}
+        if item.deal.max_uses is not None:
+            result["deal"]["limit_per_order"] = item.deal.max_uses
     return result
 
 
