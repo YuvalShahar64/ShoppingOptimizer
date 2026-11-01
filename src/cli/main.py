@@ -18,7 +18,8 @@ part of the result (src/cart/; Shufersal only for now), delivered to the given
 address, takes products that can't be bought there off the result, adds a
 "cart" report to each chain, and opens each cart on checkout, where the shopper
 picks a delivery hour and pays. It needs a delivery address: cart.address in
-config.json, or --city, --street and --house-number.
+config.json, or --city, --street and --house-number. --clear-cart first removes
+the lines already in the cart; without it they're kept and listed.
 """
 import json
 import sys
@@ -58,9 +59,14 @@ def main(
     city: Optional[str] = typer.Option(None, "--city", help="Delivery city (default: cart.address in config.json)."),
     street: Optional[str] = typer.Option(None, "--street", help="Delivery street."),
     house_number: Optional[str] = typer.Option(None, "--house-number", help="Delivery house number."),
+    clear_cart: bool = typer.Option(
+        False, "--clear-cart", help="With --fill-cart: first remove the lines already in your cart."
+    ),
 ) -> None:
     if (basket is None) == (grocery_list is None):
         _fail("Give exactly one of --basket or --list.")
+    if clear_cart and not fill_cart:
+        _fail("--clear-cart only works with --fill-cart.")
     if grocery_list is not None:
         _fail("--list needs the NLP layer, which isn't built yet. Use --basket with basket lines.")
     address = _address(city, street, house_number) if fill_cart else None
@@ -78,7 +84,7 @@ def main(
     handoffs = []
     if address is not None and result["status"] != "error":
         try:
-            handoffs = runner.fill_carts(result, address)
+            handoffs = runner.fill_carts(result, address, clear=clear_cart)
         except AddressError as error:
             _fail(str(error))
         runner.summarize(result)

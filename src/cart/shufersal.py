@@ -12,14 +12,16 @@ CSRF token and cookies, the way the site's scripts send them:
     POST /checkout/address/select-cart-address           {addressCode}: deliver this cart there
     GET  /checkout/address/getSelectedAddress
     GET  /assortment/test/<code>                         -> whether the selected address's store sells it
-    POST /cart/add                                       {productCode, qty, ...}
+    POST /cart/add                                       {productCode, qty, ...}; sets the line's quantity
+    POST /cart/update?entryNumber=&qty=0                 removes a line
     GET  /cart/load                                      -> the cart, as HTML
 Stock depends on the delivery address (stores differ by zone, even within a
 city), so the address is selected before anything is checked or added.
 
-Site product codes are "P_" + the barcode, with Shufersal's own 7290000 prefix
-and the zeros after it dropped: 7290000060880 -> P_60880,
-shufersal_7290000000022 -> P_22.
+Site product codes are "P_" + the barcode, with a 729000 prefix and the zeros
+after it dropped: 7290000060880 -> P_60880, 7290005287251 -> P_5287251,
+shufersal_7290000000022 -> P_22. Other barcodes are kept whole
+(7290111568206 -> P_7290111568206).
 """
 import json
 import re
@@ -38,7 +40,7 @@ LOGIN_URL = HOME_URL + "login"
 CHECKOUT_URL = HOME_URL + "miglog-checkout"
 
 _TIMEOUT_MS = 60_000
-_OWN_PREFIX = "7290000"
+_OWN_PREFIX = "729000"
 _SLUG_PREFIX = CHAINS["Shufersal"].slug + "_"
 
 _GET = """async (path) => {
@@ -51,7 +53,13 @@ _POST = """async ([path, body]) => {
     body: JSON.stringify(body)});
   return [r.status, await r.text()];
 }"""
-_LOGGED_IN = "() => !!(window.miglog && miglog.account && miglog.account.anonymous === false)"
+_POST_FORM = """async ([path, body]) => {
+  const r = await fetch(ACC.config.encodedContextPath + path, {method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'CSRFToken': ACC.config.CSRFToken},
+    body});
+  return [r.status, await r.text()];
+}"""
+_LOGGED_IN ="() => !!(window.miglog && miglog.account && miglog.account.anonymous === false)"
 # The site's own SMS popup, as it shows before saving an address: Shufersal texts
 # the account's phone a code and the shopper types it. Resolves true once the
 # code is accepted, false on timeout.
@@ -152,7 +160,8 @@ class _CartParser(HTMLParser):
         if tag == "article" and "miglog-prod" in classes and attrs.get("data-product-code"):
             self._close_line()
             self._line = {"code": attrs["data-product-code"], "quantity": float(attrs.get("data-entry-qty") or 0),
-                          "price": None, "in_stock": "miglog-cart-prod-notInStock" not in classes, "name": ""}
+                          "price": None, "in_stock": "miglog-cart-prod-notInStock" not in classes, "name": "",
+                          "entry_number": int(attrs.get("data-entry-number") or 0)}
         elif self._line is not None and "miglog-prod-totalPrize" in classes:
             self._in = "price"
         elif self._line is not None and "miglog-prod-name" in classes and not self._line["name"]:
@@ -262,13 +271,18 @@ class ShufersalCart:
         if selected.get("id") != address_id:
             raise AddressError(f"Shufersal didn't switch the cart to {label}")
 
-    def fill(self, items: List[CartItem], address: str) -> FillReport:
+    def fill(self, items: List[CartItem], address: str, clear: bool = False) -> FillReport:
         """Adds every item the selected address's store sells, and reports what
-        the cart took. Stock is checked here, once, before anything is added."""
+        the cart took. Stock is checked here, once, before anything is added.
+        With `clear`, the lines already in the cart are removed first."""
         report = FillReport(address=address)
         existing = self.lines()
-        report.existing = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity,
-                            "in_stock": l.in_stock and bool(l.price)} for l in existing]
+        described = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity,
+                      "in_stock": l.in_stock and bool(l.price)} for l in existing]
+        if clear and existing:
+            existing = self.clear(existing)
+            report.cleared = [d for d in described if d["site_code"] not in {l.code for l in existing}]
+        report.existing = [d for d in described if d["site_code"] in {l.code for l in existing}]
         before = {line.code: line.quantity for line in existing}
         sold = {}
         for code, item in _by_code(items).items():
@@ -316,6 +330,15 @@ class ShufersalCart:
                     break
         return list(merged.values())
 
+    def clear(self, lines: List[CartLine]) -> List[CartLine]:
+        """Removes `lines` one by one, as the site's own delete button does (its
+        "empty cart" button doesn't keep the cart empty). Returns the lines still
+        in the cart afterwards."""
+        # Last entry first, so the entry numbers of the ones left don't shift.
+        for line in sorted(lines, key=lambda l: l.entry_number, reverse=True):
+            self._post_form(f"/cart/update?entryNumber={line.entry_number}&qty=0", "quantity=0")
+        return self.lines()
+
     def sells(self, code: str) -> bool:
         return self._get(f"/assortment/test/{quote(code)}").strip() == "true"
 
@@ -340,9 +363,15 @@ class ShufersalCart:
             raise CartError(f"Shufersal sent something other than JSON for GET {path}")
 
     def _post(self, path: str, body: dict) -> str:
-        status, text = self._page.evaluate(_POST, [path, body])
+        return self._check("POST", path, *self._page.evaluate(_POST, [path, body]))
+
+    def _post_form(self, path: str, body: str) -> str:
+        return self._check("POST", path, *self._page.evaluate(_POST_FORM, [path, body]))
+
+    @staticmethod
+    def _check(method: str, path: str, status: int, text: str) -> str:
         if not 200 <= status < 300:
-            raise CartError(f"Shufersal answered {status} to POST {path}")
+            raise CartError(f"Shufersal answered {status} to {method} {path}")
         return text
 
 

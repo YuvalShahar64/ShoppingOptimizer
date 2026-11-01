@@ -16,7 +16,8 @@ flowchart TD
     C2 -- yes --> D{saved in the account?}
     D -- no --> D1[SMS window: site texts a code,<br/>shopper types it, address added] --> E
     D -- yes --> E[select it for the cart]
-    E --> F[stock check per product<br/>at that address]
+    E --> E1[--clear-cart: remove the earlier lines]
+    E1 --> F[stock check per product<br/>at that address]
     F --> G[add what's sold, read cart back]
     G --> H[take unbuyable products out of the result]
     H --> I[terminal summary: address, what was<br/>already in the cart, removed, price notes]
@@ -32,7 +33,7 @@ Everything except the windows runs in a hidden browser.
 | `src/cart/runner.py` | Orchestration: session, windows, address confirmation, summary, checkout |
 | `src/cart/shufersal.py` | Shufersal's endpoints, address matching, stock check, cart read-back |
 | `src/cart/base.py` | Shared types, the `FillReport`, removing products from the result |
-| `src/cli/main.py` | `--fill-cart`, `--city/--street/--house-number` |
+| `src/cli/main.py` | `--fill-cart`, `--clear-cart`, `--city/--street/--house-number` |
 | `config.json` → `cart` | Default address, window timeout, session folder (`data/sessions/`, not committed) |
 
 ## Key Decisions
@@ -44,7 +45,7 @@ Everything except the windows runs in a hidden browser.
 - **A guessed address is always confirmed.** Names are matched to the site's spelling (word order, abbreviations, names cut short). A typo gets the most similar name, and the run stops to ask.
 - **The SMS check is never bypassed.** It's the site's own protection for adding addresses.
 - **Stock is checked once,** before adding. Unbuyable products are removed from the result and listed; they aren't replaced.
-- **Earlier cart lines are left alone and listed.** On the logged-in cart, "add" sets a line's quantity, so ours goes on top of what's there.
+- **Earlier cart lines are left alone and listed, unless `--clear-cart` is given.** That flag removes them one by one, because the site's "empty cart" button doesn't keep the cart empty. On the logged-in cart, "add" sets a line's quantity, so ours goes on top of what's there.
 - **One adapter per chain.** A new chain adds a class like `ShufersalCart` to `ADAPTERS`.
 
 ## Limits

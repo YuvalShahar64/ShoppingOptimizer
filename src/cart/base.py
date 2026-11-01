@@ -36,6 +36,8 @@ class CartLine:
     price: Optional[float]
     in_stock: bool
     name: str = ""
+    # The line's position in the cart, which the site's update requests address.
+    entry_number: int = 0
 
 
 @dataclass
@@ -49,6 +51,8 @@ class FillReport:
     # Lines that were in the account's cart before this run; left as they are,
     # so they're ordered too (those in stock).
     existing: List[Dict[str, Any]] = field(default_factory=list)
+    # Lines that were in the cart before this run and were removed (--clear-cart).
+    cleared: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -59,6 +63,7 @@ class FillReport:
             "added": self.added,
             "removed": self.removed,
             "existing": self.existing,
+            "cleared": self.cleared,
         }
 
 

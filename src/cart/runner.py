@@ -44,11 +44,12 @@ class Handoff:
     session: Path
 
 
-def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optional[Notify] = None,
-               confirm: Optional[Confirm] = None) -> List[Handoff]:
-    """Fills the account's cart of each chain of an optimizer result. An address
-    the site doesn't know, or a closest match the shopper doesn't confirm,
-    raises AddressError; other failures are reported in the chain's "cart" entry."""
+def fill_carts(result: Dict[str, Any], address: AddressSettings, clear: bool = False,
+               notify: Optional[Notify] = None, confirm: Optional[Confirm] = None) -> List[Handoff]:
+    """Fills the account's cart of each chain of an optimizer result, after
+    removing the lines already in it if `clear`. An address the site doesn't
+    know, or a closest match the shopper doesn't confirm, raises AddressError;
+    other failures are reported in the chain's "cart" entry."""
     notify = notify or _to_stderr
     confirm = confirm or _ask
     wait_ms = settings.cart.checkout_window_minutes * 60_000
@@ -74,7 +75,7 @@ def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optiona
                         address_id = cart.add_address(destination, wait_ms)
                 with _cart(playwright, adapter, session, headless=True) as cart:
                     cart.select_address(address_id, destination.label)
-                    report = cart.fill(cart_items(chain), destination.label)
+                    report = cart.fill(cart_items(chain), destination.label, clear=clear)
                 report.address_notes = destination.notes
             except AddressError:
                 raise
@@ -103,9 +104,14 @@ def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
         notify(f"{name}: delivery to {cart['address']}.")
         for note in cart["address_notes"]:
             notify(f"  ! {note} (you confirmed it).")
+        if cart["cleared"]:
+            notify(f"  Removed the {len(cart['cleared'])} lines that were in your cart before this run:")
+            for line in cart["cleared"]:
+                notify(f"    {line['name'] or line['site_code']} x{line['site_quantity']:g}")
         if cart["existing"]:
             notify(f"  Your cart already had {len(cart['existing'])} lines before this run. "
-                   f"They're left as they are, so they'll be ordered too:")
+                   f"They're left as they are, so they'll be ordered too"
+                   f"{'' if cart['cleared'] else ' (--clear-cart removes them)'}:")
             for line in cart["existing"]:
                 stock = "" if line["in_stock"] else " (out of stock here: it won't be delivered)"
                 notify(f"    {line['name'] or line['site_code']} x{line['site_quantity']:g}{stock}")

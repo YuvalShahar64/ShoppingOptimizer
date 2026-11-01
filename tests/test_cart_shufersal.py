@@ -4,20 +4,21 @@ from urllib.parse import unquote
 import pytest
 
 from src.cart.base import AddressError, CartError, CartItem, cart_items
-from src.cart.shufersal import _LOGGED_IN, _SMS, ShufersalCart, parse_cart, pick, site_code, zip_code
+from src.cart.shufersal import (_LOGGED_IN, _POST_FORM, _SMS, ShufersalCart, parse_cart, pick, site_code,
+                                zip_code)
 from src.config import AddressSettings
 
 ADDRESS = AddressSettings(city="באר שבע", street="יעקב כהן", number="10")
 
 
-def cart_line(code, qty, price, out_of_stock=False, name="שם"):
+def cart_line(code, qty, price, out_of_stock=False, name="שם", entry=0):
     """A cart line as /cart/load renders it (trimmed). Every line carries the
     hidden "חסר במלאי" message, in stock or not."""
     extra = " errorCalc miglog-cart-prod-notInStock" if out_of_stock else ""
     return f"""
     <div class="miglog-cart-summary-prod-wrp new miglog-cart-prod-wrp ">
       <article class="miglog-prod miglog-sellingmethod-by_unit miglog-incart miglog-prod{extra}"
-               data-product-code="{code}" data-entry-number="0" data-entry-qty="{qty}">
+               data-product-code="{code}" data-entry-number="{entry}" data-entry-qty="{qty}">
         <h3 class="miglog-text3 miglog-prod-name"><a data-product-code="{code}">{name}</a></h3>
         <h3 class="miglog-text3 miglog-bold miglog-notInStock-msg">חסר במלאי</h3>
         <p class="miglog-text2 miglog-prod-totalPrize ">
@@ -34,10 +35,12 @@ def cart_html(*lines):
 @pytest.mark.parametrize("barcode, code", [
     ("7290000060880", "P_60880"),
     ("shufersal_7290000000022", "P_22"),
+    ("7290005287251", "P_5287251"),        # the prefix is 729000, not 7290000
+    ("7290111568206", "P_7290111568206"),
     ("7296073706793", "P_7296073706793"),
     ("4800888219510", "P_4800888219510"),
 ])
-def test_site_code_drops_shufersals_own_prefix(barcode, code):
+def test_site_code_drops_the_729000_prefix(barcode, code):
     assert site_code(barcode) == code
 
 
@@ -110,6 +113,8 @@ def test_parse_cart_reads_every_line_including_the_last():
     assert [(l.code, l.quantity, l.price, l.in_stock) for l in lines] == [
         ("P_60880", 2.0, 13.0, True), ("P_42015", 1.0, 0.0, False), ("P_22", 1.5, 13.35, True)]
     assert lines[0].name == "ספגטי"
+    assert [l.entry_number for l in parse_cart(cart_html(cart_line("P_1", "1", "1", entry=0),
+                                                         cart_line("P_2", "1", "1", entry=1)))] == [0, 1]
 
 
 def test_parse_cart_of_an_empty_cart():
@@ -139,6 +144,8 @@ class FakeSite:
         self.selected = self.addresses[0]["id"] if self.addresses else None
         self.sms, self.sms_sent_to = sms, None
         self.added = []
+        # Lines the site refuses to remove.
+        self.sticky = set()
 
     def evaluate(self, script, arg=None):
         if script == _LOGGED_IN:
@@ -146,6 +153,8 @@ class FakeSite:
         if script == _SMS:
             self.sms_sent_to = arg[0]
             return self.sms
+        if script == _POST_FORM:
+            return self.post_form(*arg)
         if isinstance(arg, list):
             return self.post(*arg)
         return self.get(arg)
@@ -166,8 +175,18 @@ class FakeSite:
             return 200, json.dumps(next((a for a in self.addresses if a["id"] == self.selected), None))
         if path == "/cart/load":
             return 200, cart_html(*(cart_line(code, qty, 0 if code in self.out_of_stock else self.prices.get(code, 5.0),
-                                              out_of_stock=code in self.out_of_stock, name=f"name {code}")
-                                    for code, qty in self.cart.items()))
+                                              out_of_stock=code in self.out_of_stock, name=f"name {code}", entry=n)
+                                    for n, (code, qty) in enumerate(self.cart.items())))
+        return 404, "Not Found"
+
+    def post_form(self, path, body):
+        # /cart/update?entryNumber=N&qty=0 removes the cart's Nth line.
+        if path.startswith("/cart/update?") and "qty=0" in path and body == "quantity=0":
+            entry = int(path.split("entryNumber=")[1].split("&")[0])
+            code = list(self.cart)[entry]
+            if code not in self.sticky:
+                del self.cart[code]
+            return 200, "<div>cart</div>"
         return 404, "Not Found"
 
     @staticmethod
@@ -301,6 +320,26 @@ def test_fill_leaves_what_was_already_in_the_cart_and_reports_it():
         ("P_99", 1, True), ("P_60880", 1, True)]
     assert report.existing[0]["name"] == "name P_99"
     assert report.added[0]["site_quantity"] == 2 and report.added[0]["notes"] == []
+
+
+def test_fill_with_clear_removes_the_earlier_lines_first():
+    site = FakeSite(cart={"P_99": 1, "P_60880": 1, "P_7": 3})
+
+    report = ShufersalCart(site).fill([item("7290000060880", 2, 10.0)], "x", clear=True)
+
+    assert site.cart == {"P_60880": 2}
+    assert [c["site_code"] for c in report.cleared] == ["P_99", "P_60880", "P_7"]
+    assert report.existing == [] and report.added[0]["site_quantity"] == 2
+
+
+def test_a_line_the_site_wont_remove_stays_listed_as_existing():
+    site = FakeSite(cart={"P_99": 1, "P_7": 3})
+    site.sticky = {"P_7"}
+
+    report = ShufersalCart(site).fill([item("7290000060880")], "x", clear=True)
+
+    assert [c["site_code"] for c in report.cleared] == ["P_99"]
+    assert [e["site_code"] for e in report.existing] == ["P_7"]
 
 
 def test_fill_adds_a_product_picked_by_two_lines_once():

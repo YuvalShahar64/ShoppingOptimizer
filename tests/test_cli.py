@@ -105,8 +105,8 @@ def fake_carts(monkeypatch):
     from src.cart import runner
     calls = {}
 
-    def fill_carts(result, address):
-        calls["address"] = address
+    def fill_carts(result, address, clear=False):
+        calls.update(address=address, clear=clear)
         for chain in result["chains"]:
             chain["cart"] = {"status": "filled", "address": "כהן יעקב 10, באר שבע"}
         return ["handoff"]
@@ -128,6 +128,20 @@ def test_fill_cart_adds_a_cart_report_and_opens_checkout_after_the_summary(tmp_p
     assert json.loads(result.stdout)["chains"][0]["cart"]["address"] == "כהן יעקב 10, באר שבע"
     assert fake_carts["address"].street == "יעקב כהן"
     assert fake_carts["handoffs"] == ["handoff"] and fake_carts["summarized_first"]
+    assert fake_carts["clear"] is False
+
+
+def test_clear_cart_is_passed_on(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart", "--clear-cart",
+                 "--city", "באר שבע", "--street", "יעקב כהן", "--house-number", "10")
+
+    assert result.exit_code == 0 and fake_carts["clear"] is True
+
+
+def test_clear_cart_needs_fill_cart(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--clear-cart")
+
+    assert result.exit_code == 2 and "--fill-cart" in result.stderr
 
 
 def test_without_fill_cart_no_cart_is_filled(tmp_path, db_path, fake_carts):
@@ -153,7 +167,7 @@ def test_an_unknown_address_is_refused(tmp_path, db_path, monkeypatch):
     from src.cart import runner
     from src.cart.base import AddressError
 
-    def fill_carts(result, address):
+    def fill_carts(result, address, clear=False):
         raise AddressError("Shufersal doesn't know the street \"אין כזה\"")
 
     monkeypatch.setattr(runner, "fill_carts", fill_carts)

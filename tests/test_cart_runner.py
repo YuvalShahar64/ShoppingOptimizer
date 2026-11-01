@@ -85,6 +85,7 @@ def test_summary_names_the_address_removed_products_notes_and_existing_lines():
         "removed": [{"name": "חלב 3%", "reason": "not sold for delivery to this address"}],
         "existing": [{"site_code": "P_99", "name": "קוטג' תנובה 5%", "site_quantity": 3.0, "in_stock": False},
                      {"site_code": "P_60880", "name": "ספגטי", "site_quantity": 2.0, "in_stock": True}],
+        "cleared": [],
     }
 
     lines = messages(result)
@@ -98,6 +99,19 @@ def test_summary_names_the_address_removed_products_notes_and_existing_lines():
     assert "Added 1 products, ₪21.80" in text
     assert "Removed from the list: חלב 3% (not sold for delivery to this address)" in text
     assert "חומוס: the cart charges 21.80, not 19.80" in text
+
+
+def test_summary_lists_the_lines_clear_cart_removed():
+    result = copy.deepcopy(RESULT)
+    result["chains"][0]["cart"] = {
+        "status": "filled", "address": "x", "site_subtotal": 5.0, "address_notes": [], "added": [], "removed": [],
+        "existing": [], "cleared": [{"site_code": "P_99", "name": "קוטג' תנובה 5%", "site_quantity": 3.0}],
+    }
+
+    text = "\n".join(messages(result))
+
+    assert "Removed the 1 lines that were in your cart before this run:" in text and "קוטג' תנובה 5% x3" in text
+    assert "already had" not in text
 
 
 def test_summary_passes_on_an_unsupported_chains_message():
