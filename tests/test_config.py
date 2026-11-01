@@ -53,3 +53,13 @@ def test_delivery_terms_must_be_valid(tmp_path):
 
     with pytest.raises(ValidationError):
         load_settings(path)
+
+
+def test_cart_address_is_optional_but_complete_when_given(tmp_path):
+    assert load_settings(write_config(tmp_path, lambda c: c["cart"].update(address=None))).cart.address is None
+
+    full = {"city": "באר שבע", "street": "יעקב כהן", "number": "10"}
+    assert load_settings(write_config(tmp_path, lambda c: c["cart"].update(address=full))).cart.address.number == "10"
+
+    with pytest.raises(ValidationError):
+        load_settings(write_config(tmp_path, lambda c: c["cart"].update(address={"city": "באר שבע", "street": ""})))

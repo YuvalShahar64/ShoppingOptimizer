@@ -97,3 +97,64 @@ def test_free_text_list_needs_the_nlp_layer(tmp_path):
 def test_exactly_one_input_is_required(tmp_path):
     assert run().exit_code == 2
     assert run("--list", "milk", "--basket", basket(tmp_path, [EGGS])).exit_code == 2
+
+
+@pytest.fixture
+def fake_carts(monkeypatch):
+    """Stands in for the browser steps of --fill-cart."""
+    from src.cart import runner
+    calls = {}
+
+    def fill_carts(result, address):
+        calls["address"] = address
+        for chain in result["chains"]:
+            chain["cart"] = {"status": "filled", "cart_id": "guid-1"}
+        return ["handoff"]
+
+    monkeypatch.setattr(runner, "fill_carts", fill_carts)
+    monkeypatch.setattr(runner, "open_checkout", lambda handoffs, minutes: calls.update(handoffs=handoffs))
+    return calls
+
+
+def test_fill_cart_adds_a_cart_report_and_opens_checkout(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart",
+                 "--city", "באר שבע", "--street", "יעקב כהן", "--house-number", "10")
+
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["chains"][0]["cart"]["cart_id"] == "guid-1"
+    assert fake_carts["address"].street == "יעקב כהן"
+    assert fake_carts["handoffs"] == ["handoff"]
+
+
+def test_without_fill_cart_no_cart_is_filled(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path))
+
+    assert result.exit_code == 0 and "cart" not in json.loads(result.stdout)["chains"][0]
+    assert "address" not in fake_carts and fake_carts["handoffs"] == []
+
+
+def test_fill_cart_needs_an_address(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart")
+
+    assert result.exit_code == 2 and "cart.address" in result.stderr
+
+
+def test_fill_cart_needs_the_whole_address(tmp_path, db_path, fake_carts):
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart", "--city", "באר שבע")
+
+    assert result.exit_code == 2 and "--house-number" in result.stderr
+
+
+def test_an_unknown_address_is_refused(tmp_path, db_path, monkeypatch):
+    from src.cart import runner
+    from src.cart.base import AddressError
+
+    def fill_carts(result, address):
+        raise AddressError("Shufersal doesn't know the street \"אין כזה\"")
+
+    monkeypatch.setattr(runner, "fill_carts", fill_carts)
+
+    result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart",
+                 "--city", "באר שבע", "--street", "אין כזה", "--house-number", "1")
+
+    assert result.exit_code == 2 and "אין כזה" in result.stderr and result.stdout == ""

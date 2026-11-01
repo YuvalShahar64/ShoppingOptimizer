@@ -2,8 +2,8 @@
 **Last Updated:** October 2026
 
 ## 1. The Checkout Experience (Post-MVP)
-*   *Current State:* The bot outputs a JSON payload.
-*   *Future Target:* Generate direct deep-links to prepopulated supermarket carts, or use browser automation (like Playwright) to actively inject the basket into the user's logged-in supermarket accounts.
+*   *Status:* Shufersal solved. `--fill-cart` fills a guest cart for the delivery address in a hidden browser and opens it in a window where the shopper logs in and checks out (see ARCHITECTURE_DECISIONS.md, section 3).
+*   *Remaining:* Rami Levy and other chains need their own adapters. The hand-off needs our window: a link can't carry the cart (HttpOnly cookie), and a browser extension that could set the cookie isn't built. Items out of stock at the address are reported, not replaced; re-optimizing without them is open (see section 5). If the shopper declines the site's "add the items from before login?" prompt, our items are dropped from their cart.
 
 ## 2. Private Label Resolution
 *   *Status:* Planned. Store brands are now stored and marked (`is_private_label`) instead of excluded, and compete as normal candidates unless the shopper names another brand. Because they don't share barcodes, they are matched across chains through the NLP-assigned `canonical_category` (see ARCHITECTURE_DECISIONS.md, section 5).

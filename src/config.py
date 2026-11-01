@@ -86,12 +86,34 @@ class OptimizerSettings(BaseModel):
     max_price_age_days: int = Field(ge=1)
 
 
+class AddressSettings(BaseModel):
+    """A delivery address, written as the shopper would ("שדרות בן גוריון");
+    each chain's cart adapter matches it to the site's own spelling."""
+    model_config = _SECTION
+
+    city: str = Field(min_length=1)
+    street: str = Field(min_length=1)
+    # A string, since house numbers can carry a letter ("12א").
+    number: str = Field(min_length=1)
+
+
+class CartSettings(BaseModel):
+    model_config = _SECTION
+
+    # Where the chains deliver; it decides which store's stock fills the cart.
+    # null = give it on the command line (--city, --street, --house-number).
+    address: Optional[AddressSettings]
+    # How long the checkout window waits for the shopper before closing.
+    checkout_window_minutes: int = Field(ge=1)
+
+
 class Settings(BaseModel):
     model_config = _SECTION
 
     scraper: ScraperSettings
     database: DatabaseSettings
     optimizer: OptimizerSettings
+    cart: CartSettings
 
     @model_validator(mode="after")
     def _delivery_for_every_target_chain(self):
