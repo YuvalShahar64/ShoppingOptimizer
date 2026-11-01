@@ -1,87 +1,114 @@
 """
-Puts the optimizer's result into the chains' online carts, in two steps:
+Puts the optimizer's result into the shopper's own online carts:
 
-    handoffs = fill_carts(result, address)   # a hidden browser fills a guest cart per chain;
-                                              # each chain in `result` gains a "cart" report
-    open_checkout(handoffs, minutes)          # a visible window per cart, where the shopper
-                                              # logs in and pays
+    handoffs = fill_carts(result, address)   # per chain: log in (saved session), deliver
+                                              # to `address`, fill the cart; products that
+                                              # can't be bought there leave `result`
+    summarize(result)                         # what's in each cart, and what was removed
+    open_checkout(handoffs, minutes)          # a window per cart, on checkout: the shopper
+                                              # picks a delivery hour and pays
 
-The guest cart lives on the chain's server, keyed by the hidden browser's
-cookies, so the visible window gets those cookies and opens on the same cart.
-After the shopper logs in, the window's cart is read once more, since stock can
-differ for the address saved in their account.
+Each chain's login session (cookies, never a password) is kept under
+cart.session_directory, so the shopper logs in once. A window opens only when
+the shopper is needed: to log in when there's no valid session, and to type the
+SMS code a chain sends before a new address is saved to the account.
 
 Only Shufersal has an adapter so far; other chains are reported as unsupported.
 """
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from src.cart.base import AddressError, CartError, cart_items
-from src.cart.shufersal import CART_URL, ShufersalCart, parse_cart
+from src.cart.base import AddressError, CartError, cart_items, remove_products
+from src.cart.shufersal import ShufersalCart
 from src.chains import LABELS_BY_CHAIN_ID
-from src.config import AddressSettings
+from src.config import AddressSettings, settings
 
 ADAPTERS = {"Shufersal": ShufersalCart}
-CHECKOUT_URLS = {"Shufersal": CART_URL}
 
-_LOGGED_IN = "() => !!(window.miglog && miglog.account && miglog.account.anonymous === false)"
-_LOAD_CART = "async () => (await fetch(ACC.config.encodedContextPath + '/cart/load')).text()"
+Notify = Callable[[str], None]
 
 
 @dataclass
 class Handoff:
-    chain_label: str
     chain_name: str
     url: str
-    # Playwright storage state (cookies) of the browser that filled the cart.
-    storage_state: Dict[str, Any]
-    # Site codes and names of the items put in the cart, to check after login.
-    items: Dict[str, str]
+    # The chain's saved login session (Playwright storage state).
+    session: Path
 
 
-def fill_carts(result: Dict[str, Any], address: AddressSettings) -> List[Handoff]:
-    """Fills a guest cart for each chain of an optimizer result. An address the
-    site doesn't know raises AddressError; other failures are reported in the
-    chain's "cart" entry."""
+def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optional[Notify] = None) -> List[Handoff]:
+    """Fills the account's cart of each chain of an optimizer result. An address
+    the site doesn't know raises AddressError; other failures are reported in
+    the chain's "cart" entry."""
+    notify = notify or _to_stderr
+    wait_ms = settings.cart.checkout_window_minutes * 60_000
     handoffs = []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        try:
-            for chain in result.get("chains", []):
-                label = LABELS_BY_CHAIN_ID.get(chain["chain_id"], chain["chain_id"])
-                adapter = ADAPTERS.get(label)
-                if adapter is None:
-                    chain["cart"] = {"status": "unsupported", "message": f"Filling {label}'s cart isn't supported yet"}
-                    continue
-                context = browser.new_context(locale="he-IL")
-                try:
-                    report = adapter.open(context).fill(cart_items(chain), address)
-                    chain["cart"] = report.as_dict()
-                    if report.added:
-                        handoffs.append(Handoff(
-                            chain_label=label, chain_name=chain["chain_name"], url=CHECKOUT_URLS[label],
-                            storage_state=context.storage_state(),
-                            items={a["site_code"]: a["name"] for a in report.added},
-                        ))
-                except AddressError:
-                    raise
-                except (CartError, PlaywrightError) as error:
-                    chain["cart"] = {"status": "error", "message": str(error)}
-                finally:
-                    context.close()
-        finally:
-            browser.close()
+        for chain in result.get("chains", []):
+            label = LABELS_BY_CHAIN_ID.get(chain["chain_id"]) or chain["chain_id"]
+            adapter = ADAPTERS.get(label)
+            if adapter is None:
+                chain["cart"] = {"status": "unsupported", "message": f"Filling {label}'s cart isn't supported yet"}
+                continue
+            session = settings.cart.session_path / f"{label}.json"
+            try:
+                _log_in(playwright, adapter, session, chain["chain_name"], wait_ms, notify)
+                with _cart(playwright, adapter, session, headless=True) as cart:
+                    destination = cart.find_address(address)
+                address_id = destination.saved_id
+                if address_id is None:
+                    notify(f"{chain['chain_name']}: adding {destination.label} to your account. "
+                           f"Type the code {chain['chain_name']} texts you in the window that opens.")
+                    with _cart(playwright, adapter, session, headless=False) as cart:
+                        address_id = cart.add_address(destination, wait_ms)
+                with _cart(playwright, adapter, session, headless=True) as cart:
+                    cart.select_address(address_id, destination.label)
+                    report = cart.fill(cart_items(chain), destination.label)
+            except AddressError:
+                raise
+            except (CartError, PlaywrightError) as error:
+                chain["cart"] = {"status": "error", "message": str(error)}
+                continue
+            chain["cart"] = report.as_dict()
+            remove_products(result, chain, [r["barcode"] for r in report.removed])
+            if report.added:
+                handoffs.append(Handoff(chain["chain_name"], adapter.checkout_url, session))
     return handoffs
 
 
-def open_checkout(handoffs: List[Handoff], minutes: int,
-                  notify: Optional[Callable[[str], None]] = None) -> None:
-    """Opens a visible window on each filled cart and waits until the shopper
-    closes them all, or `minutes` pass."""
+def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
+    """Tells the shopper, before any checkout window opens, what each cart holds
+    and what was taken off the list."""
+    notify = notify or _to_stderr
+    for chain in result.get("chains", []):
+        cart = chain.get("cart")
+        if cart is None:
+            continue
+        name = chain["chain_name"]
+        if cart["status"] not in ("filled", "empty"):
+            notify(f"{name}: {cart['message']}")
+            continue
+        notify(f"{name}: {len(cart['added'])} products in your cart for delivery to {cart['address']}, "
+               f"₪{cart['site_subtotal']:.2f} at the site's prices.")
+        for removed in cart["removed"]:
+            notify(f"  Removed from the list: {removed['name']} ({removed['reason']}).")
+        for added in cart["added"]:
+            for note in added["notes"]:
+                notify(f"  {added['name']}: {note}.")
+        if cart["existing"]:
+            names = ", ".join(e["name"] or e["site_code"] for e in cart["existing"])
+            notify(f"  Already in your cart before this run, left as is: {names}.")
+
+
+def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify] = None) -> None:
+    """Opens a window on each filled cart's checkout, and waits until the
+    shopper closes them all, or `minutes` pass."""
     notify = notify or _to_stderr
     if not handoffs:
         return
@@ -90,54 +117,80 @@ def open_checkout(handoffs: List[Handoff], minutes: int,
         try:
             windows = []
             for handoff in handoffs:
-                context = browser.new_context(locale="he-IL", storage_state=handoff.storage_state, no_viewport=True)
+                context = browser.new_context(locale="he-IL", storage_state=str(handoff.session), no_viewport=True)
                 page = context.new_page()
                 page.goto(handoff.url, wait_until="domcontentloaded", timeout=60_000)
-                windows.append((handoff, page))
-                notify(f"{handoff.chain_name}: your cart is open. Log in and check out there. If the site asks "
-                       f"whether to add the items you added before logging in, choose \"כן, הוסיפו את הפריטים לסל\".")
-            _wait_for_shopper(windows, minutes * 60_000, notify)
+                windows.append((handoff, context, page))
+                notify(f"{handoff.chain_name}: your cart is open. Pick a delivery hour and pay.")
+            waited = 0
+            while waited < minutes * 60_000 and any(not page.is_closed() for _, _, page in windows):
+                _pause(windows)
+                waited += 2000
+            for handoff, context, _ in windows:
+                # Keep the cookies the site refreshed, so the session lasts.
+                context.storage_state(path=str(handoff.session))
         finally:
             browser.close()
+
+
+def _log_in(playwright, adapter, session: Path, chain_name: str, wait_ms: int, notify: Notify) -> None:
+    """Makes sure `session` holds a logged-in session, opening a login window if it doesn't."""
+    if session.exists():
+        with _cart(playwright, adapter, session, headless=True) as cart:
+            if cart.logged_in():
+                return
+    notify(f"{chain_name}: log in in the window that opens. This is needed once; "
+           f"the session is kept in {session}.")
+    browser = playwright.chromium.launch(headless=False)
+    try:
+        context = browser.new_context(locale="he-IL", no_viewport=True)
+        cart = adapter.open(context, adapter.login_url)
+        waited = 0
+        while not _safely(cart.logged_in):
+            if waited >= wait_ms:
+                raise CartError(f"You didn't log in to {chain_name}")
+            cart.wait(2000)
+            waited += 2000
+        session.parent.mkdir(parents=True, exist_ok=True)
+        context.storage_state(path=str(session))
+    finally:
+        browser.close()
+
+
+@contextmanager
+def _cart(playwright, adapter, session: Path, headless: bool) -> Iterator[Any]:
+    """The chain's cart in a browser logged in with `session`, which is saved
+    again on the way out."""
+    browser = playwright.chromium.launch(headless=headless)
+    try:
+        context = browser.new_context(locale="he-IL", storage_state=str(session), no_viewport=not headless)
+        yield adapter.open(context)
+        context.storage_state(path=str(session))
+    finally:
+        browser.close()
+
+
+def _safely(check: Callable[[], bool]) -> bool:
+    # A page that is navigating (as the login form does) can't be asked anything yet.
+    try:
+        return check()
+    except PlaywrightError as error:
+        if "closed" in str(error).lower():
+            raise
+        return False
+
+
+def _pause(windows) -> None:
+    for _, _, page in windows:
+        if not page.is_closed():
+            try:
+                page.wait_for_timeout(2000)
+                return
+            except PlaywrightError:
+                pass
 
 
 def _to_stderr(message: str) -> None:
     # UTF-8 regardless of the console's code page, as the CLI writes its JSON.
     sys.stderr.buffer.write((message + "\n").encode("utf-8"))
     sys.stderr.flush()
-
-
-def _wait_for_shopper(windows, timeout_ms: int, notify: Callable[[str], None]) -> None:
-    checked = set()
-    waited = 0
-    while waited < timeout_ms:
-        open_windows = [(h, p) for h, p in windows if not p.is_closed()]
-        if not open_windows:
-            return
-        for handoff, page in open_windows:
-            if handoff.chain_label in checked:
-                continue
-            try:
-                if page.evaluate(_LOGGED_IN):
-                    page.wait_for_timeout(3000)
-                    checked.add(handoff.chain_label)
-                    _report_after_login(handoff, parse_cart(page.evaluate(_LOAD_CART)), notify)
-            except PlaywrightError:
-                # The page is navigating or was closed; try again on the next round.
-                pass
-        try:
-            open_windows[0][1].wait_for_timeout(2000)
-        except PlaywrightError:
-            pass
-        waited += 2000
-    notify(f"The checkout window closes after {timeout_ms // 60_000} minutes.")
-
-
-def _report_after_login(handoff: Handoff, lines, notify: Callable[[str], None]) -> None:
-    by_code = {line.code: line for line in lines}
-    out = [name for code, name in handoff.items.items()
-           if code in by_code and (not by_code[code].in_stock or not by_code[code].price)]
-    if out:
-        notify(f"{handoff.chain_name}: for the address in your account these are out of stock: {', '.join(out)}")
-    else:
-        notify(f"{handoff.chain_name}: logged in; everything we added is in stock for your account's address.")

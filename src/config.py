@@ -103,8 +103,17 @@ class CartSettings(BaseModel):
     # Where the chains deliver; it decides which store's stock fills the cart.
     # null = give it on the command line (--city, --street, --house-number).
     address: Optional[AddressSettings]
-    # How long the checkout window waits for the shopper before closing.
+    # How long a window waits for the shopper (to log in, type an SMS code, or
+    # check out) before closing.
     checkout_window_minutes: int = Field(ge=1)
+    # Where each chain's login session (cookies, never a password) is kept, so
+    # the shopper logs in once, not on every run.
+    session_directory: str
+
+    @property
+    def session_path(self) -> Path:
+        """session_directory, resolved against the project root when relative."""
+        return _resolve(self.session_directory)
 
 
 class Settings(BaseModel):

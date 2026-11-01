@@ -13,11 +13,12 @@ format the NLP layer will produce from free text:
 
 --list (free text) needs the NLP layer, which doesn't exist yet.
 
---fill-cart also fills each chain's online cart with its part of the result
-(src/cart/; Shufersal only for now), adds a "cart" report to each chain, and
-opens a window on each cart where the shopper logs in and checks out. It needs
-a delivery address: cart.address in config.json, or --city, --street and
---house-number.
+--fill-cart also fills the shopper's own online cart at each chain with its
+part of the result (src/cart/; Shufersal only for now), delivered to the given
+address, takes products that can't be bought there off the result, adds a
+"cart" report to each chain, and opens each cart on checkout, where the shopper
+picks a delivery hour and pays. It needs a delivery address: cart.address in
+config.json, or --city, --street and --house-number.
 """
 import json
 import sys
@@ -80,6 +81,7 @@ def main(
             handoffs = runner.fill_carts(result, address)
         except AddressError as error:
             _fail(str(error))
+        runner.summarize(result)
     _write_json(result)
     runner.open_checkout(handoffs, settings.cart.checkout_window_minutes)
     if result["status"] == "error":

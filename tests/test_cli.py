@@ -108,22 +108,26 @@ def fake_carts(monkeypatch):
     def fill_carts(result, address):
         calls["address"] = address
         for chain in result["chains"]:
-            chain["cart"] = {"status": "filled", "cart_id": "guid-1"}
+            chain["cart"] = {"status": "filled", "address": "כהן יעקב 10, באר שבע"}
         return ["handoff"]
 
+    def open_checkout(handoffs, minutes):
+        calls.update(handoffs=handoffs, summarized_first="summary" in calls)
+
     monkeypatch.setattr(runner, "fill_carts", fill_carts)
-    monkeypatch.setattr(runner, "open_checkout", lambda handoffs, minutes: calls.update(handoffs=handoffs))
+    monkeypatch.setattr(runner, "summarize", lambda result: calls.update(summary=result))
+    monkeypatch.setattr(runner, "open_checkout", open_checkout)
     return calls
 
 
-def test_fill_cart_adds_a_cart_report_and_opens_checkout(tmp_path, db_path, fake_carts):
+def test_fill_cart_adds_a_cart_report_and_opens_checkout_after_the_summary(tmp_path, db_path, fake_carts):
     result = run("--basket", basket(tmp_path, [EGGS]), "--db", str(db_path), "--fill-cart",
                  "--city", "באר שבע", "--street", "יעקב כהן", "--house-number", "10")
 
     assert result.exit_code == 0
-    assert json.loads(result.stdout)["chains"][0]["cart"]["cart_id"] == "guid-1"
+    assert json.loads(result.stdout)["chains"][0]["cart"]["address"] == "כהן יעקב 10, באר שבע"
     assert fake_carts["address"].street == "יעקב כהן"
-    assert fake_carts["handoffs"] == ["handoff"]
+    assert fake_carts["handoffs"] == ["handoff"] and fake_carts["summarized_first"]
 
 
 def test_without_fill_cart_no_cart_is_filled(tmp_path, db_path, fake_carts):

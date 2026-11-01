@@ -20,6 +20,7 @@
   },
   "cart": {
     "address": null,
-    "checkout_window_minutes": 30
+    "checkout_window_minutes": 30,
+    "session_directory": "data/sessions"
   }
 }

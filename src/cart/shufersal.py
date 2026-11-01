@@ -1,21 +1,21 @@
 """
-Fills a guest cart on shufersal.co.il.
-
-The site keeps a guest's cart on its server, keyed by the `miglog-cart` cookie,
-so a cart filled in a hidden browser can be handed to a visible one (see
-src/cart/runner.py). When the shopper logs in there, the site offers to add
-the guest cart's items to their account's cart.
+Fills the shopper's own cart on shufersal.co.il, logged in with a saved session
+(see src/cart/runner.py).
 
 Every request is sent from inside a page of the site, with the page's own
 CSRF token and cookies, the way the site's scripts send them:
-    GET  /assortment/cities/<name>                 -> [{code, name}]
-    GET  /assortment/streets/<city code>/<prefix>  -> [{code, name}]
-    POST /assortment/setAddress?city=&street=&streetNumber=
-    GET  /assortment/test/<code>                   -> whether the address's store sells it
-    POST /cart/add                                 {productCode, qty, ...}
-    GET  /cart/load                                -> the cart, as HTML
+    GET  /assortment/cities/<name>                       -> [{code, name}]
+    GET  /assortment/streets/<city code>/<prefix>        -> [{code, name}]
+    GET  /assortment/zipcodes/<city code>/<street code>  -> [{code, fromNumber, toNumber}]
+    GET  /checkout/address/list                          -> the account's saved addresses
+    POST /checkout/address/add                           a new saved address (needs an SMS code)
+    POST /checkout/address/select-cart-address           {addressCode}: deliver this cart there
+    GET  /checkout/address/getSelectedAddress
+    GET  /assortment/test/<code>                         -> whether the selected address's store sells it
+    POST /cart/add                                       {productCode, qty, ...}
+    GET  /cart/load                                      -> the cart, as HTML
 Stock depends on the delivery address (stores differ by zone, even within a
-city), so the address is set before anything is added.
+city), so the address is selected before anything is checked or added.
 
 Site product codes are "P_" + the barcode, with Shufersal's own 7290000 prefix
 and the zeros after it dropped: 7290000060880 -> P_60880,
@@ -23,6 +23,7 @@ shufersal_7290000000022 -> P_22.
 """
 import json
 import re
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -32,8 +33,8 @@ from src.chains import CHAINS
 from src.config import AddressSettings
 
 HOME_URL = "https://www.shufersal.co.il/online/he/"
-CART_URL = HOME_URL + "cart/cartsummary"
-CART_COOKIE = "miglog-cart"
+LOGIN_URL = HOME_URL + "login"
+CHECKOUT_URL = HOME_URL + "miglog-checkout"
 
 _TIMEOUT_MS = 60_000
 _OWN_PREFIX = "7290000"
@@ -49,6 +50,15 @@ _POST = """async ([path, body]) => {
     body: JSON.stringify(body)});
   return [r.status, await r.text()];
 }"""
+_LOGGED_IN = "() => !!(window.miglog && miglog.account && miglog.account.anonymous === false)"
+# The site's own SMS popup, as it shows before saving an address: Shufersal texts
+# the account's phone a code and the shopper types it. Resolves true once the
+# code is accepted, false on timeout.
+_SMS = """([phone, ms]) => new Promise((resolve) => {
+  miglog.eventEmitter.addListener('validateOtp:ajaxOtpPopup', () => resolve(true));
+  ACC.loadHtmlOtp(phone);
+  setTimeout(() => resolve(false), ms);
+})"""
 
 # Street names the shopper may write in full that the site abbreviates or omits.
 _STREET_WORDS = {"שדרות": "שד", "שד'": "שד", "רחוב": "", "רח'": "", "רח": ""}
@@ -63,13 +73,23 @@ def site_code(barcode: str) -> str:
 
 def pick(candidates: List[Dict[str, Any]], wanted: str, what: str) -> Dict[str, Any]:
     """The candidate named `wanted`: exactly, else with the same words in any
-    order ("יעקב כהן" is filed as "כהן יעקב")."""
+    order ("יעקב כהן" is filed as "כהן יעקב"), else a name the site cut short
+    ("מודיעין-מכבים-רעו"), else the only name holding all the words
+    ("תל אביב - יפו")."""
     target = _words(wanted)
-    exact = [c for c in candidates if _words(c["name"]) == target]
-    if not exact:
-        exact = [c for c in candidates if sorted(_words(c["name"])) == sorted(target)]
-    if exact:
-        return exact[0]
+    joined = " ".join(target)
+    tiers = [
+        lambda words: words == target,
+        lambda words: sorted(words) == sorted(target),
+        lambda words: joined.startswith(" ".join(words)) and len(" ".join(words)) >= 0.8 * len(joined),
+    ]
+    for matches in tiers:
+        found = [c for c in candidates if matches(_words(c["name"]))]
+        if found:
+            return found[0]
+    containing = [c for c in candidates if set(target) <= set(_words(c["name"]))]
+    if len(containing) == 1:
+        return containing[0]
     names = ", ".join(c["name"] for c in candidates) or "none"
     raise AddressError(f"Shufersal doesn't know the {what} \"{wanted}\" (closest: {names})")
 
@@ -77,6 +97,16 @@ def pick(candidates: List[Dict[str, Any]], wanted: str, what: str) -> Dict[str, 
 def _words(name: str) -> List[str]:
     words = [_STREET_WORDS.get(w, w) for w in re.sub(r'["״׳.,-]', " ", name).split()]
     return [w for w in words if w]
+
+
+def zip_code(zipcodes: List[Dict[str, Any]], number: str) -> Optional[str]:
+    """The zip code of a house number: the narrowest range that holds it."""
+    digits = re.match(r"\d+", number)
+    if not digits:
+        return None
+    n = int(digits.group())
+    holding = [z for z in zipcodes if z["fromNumber"] <= n <= z["toNumber"]]
+    return min(holding, key=lambda z: z["toNumber"] - z["fromNumber"])["code"] if holding else None
 
 
 def parse_cart(html: str) -> List[CartLine]:
@@ -87,16 +117,16 @@ def parse_cart(html: str) -> List[CartLine]:
 
 
 class _CartParser(HTMLParser):
-    """Each cart line is an <article data-product-code data-entry-qty> followed
-    by its price (.miglog-prod-totalPrize). Out-of-stock lines carry the class
-    miglog-cart-prod-notInStock. (Every line also has a hidden "out of stock"
-    message, so the text says nothing.)"""
+    """Each cart line is an <article data-product-code data-entry-qty> holding
+    its name (.miglog-prod-name) and price (.miglog-prod-totalPrize).
+    Out-of-stock lines carry the class miglog-cart-prod-notInStock. (Every line
+    also has a hidden "out of stock" message, so the text says nothing.)"""
 
     def __init__(self):
         super().__init__()
         self.lines: List[CartLine] = []
         self._line: Optional[dict] = None
-        self._in_price = False
+        self._in = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -104,16 +134,23 @@ class _CartParser(HTMLParser):
         if tag == "article" and "miglog-prod" in classes and attrs.get("data-product-code"):
             self._close_line()
             self._line = {"code": attrs["data-product-code"], "quantity": float(attrs.get("data-entry-qty") or 0),
-                          "price": None, "in_stock": "miglog-cart-prod-notInStock" not in classes}
+                          "price": None, "in_stock": "miglog-cart-prod-notInStock" not in classes, "name": ""}
         elif self._line is not None and "miglog-prod-totalPrize" in classes:
-            self._in_price = True
+            self._in = "price"
+        elif self._line is not None and "miglog-prod-name" in classes and not self._line["name"]:
+            self._in = "name"
 
     def handle_data(self, data):
-        if self._in_price and self._line is not None:
+        if self._line is None or self._in is None:
+            return
+        if self._in == "name" and data.strip():
+            self._line["name"] = data.strip()
+            self._in = None
+        elif self._in == "price":
             match = re.search(r"\d+(?:\.\d+)?", data.replace(",", ""))
             if match:
                 self._line["price"] = float(match.group())
-                self._in_price = False
+                self._in = None
 
     def close(self):
         super().close()
@@ -123,70 +160,129 @@ class _CartParser(HTMLParser):
         if self._line is not None:
             self.lines.append(CartLine(**self._line))
         self._line = None
-        self._in_price = False
+        self._in = None
+
+
+@dataclass
+class Destination:
+    """The delivery address on the site: a saved address of the account, or the
+    one to add (`saved_id` None)."""
+    label: str
+    saved_id: Optional[str]
+    new_address: Optional[Dict[str, Any]]
 
 
 class ShufersalCart:
-    """A guest cart, driven from a page of shufersal.co.il (Playwright, sync API)."""
+    """The account's cart, driven from a page of shufersal.co.il (Playwright, sync API)."""
+
+    login_url = LOGIN_URL
+    checkout_url = CHECKOUT_URL
 
     def __init__(self, page):
         self._page = page
 
     @classmethod
-    def open(cls, context) -> "ShufersalCart":
+    def open(cls, context, url: str = HOME_URL) -> "ShufersalCart":
         page = context.new_page()
-        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=_TIMEOUT_MS)
+        page.goto(url, wait_until="domcontentloaded", timeout=_TIMEOUT_MS)
         page.wait_for_function("() => window.ACC && ACC.config && ACC.config.CSRFToken", timeout=_TIMEOUT_MS)
         return cls(page)
 
-    def fill(self, items: List[CartItem], address: AddressSettings) -> FillReport:
-        """Sets the address, adds every item its store sells, and reports what the cart took."""
-        report = FillReport(cart_id="", address=self.set_address(address))
-        wanted = _by_code(items)
-        added = {}
-        for code, item in wanted.items():
+    def logged_in(self) -> bool:
+        return bool(self._page.evaluate(_LOGGED_IN))
+
+    def wait(self, ms: int) -> None:
+        self._page.wait_for_timeout(ms)
+
+    def find_address(self, address: AddressSettings) -> Destination:
+        """The account's saved address matching `address`, or the one to add."""
+        city = pick(self._search("/assortment/cities", address.city), address.city, "city")
+        street = pick(self._search(f"/assortment/streets/{quote(city['code'])}", address.street),
+                      address.street, "street")
+        label = f"{street['name']} {address.number}, {city['name']}"
+        saved = self._get_json("/checkout/address/list")
+        for entry in saved:
+            if ((entry.get("city") or {}).get("code") == city["code"]
+                    and (entry.get("street") or {}).get("code") == street["code"]
+                    and str(entry.get("streetNumber")).strip() == address.number.strip()):
+                return Destination(label, entry["id"], None)
+        # A new address gets the name and phone of the account's default one.
+        owner = next((a for a in saved if a.get("defaultAddress")), saved[0] if saved else None)
+        if owner is None:
+            raise AddressError("Your Shufersal account has no saved address to copy a name and phone from; "
+                               "add one on the site once")
+        zipcodes = self._get_json(f"/assortment/zipcodes/{quote(city['code'])}/{quote(street['code'])}")
+        return Destination(label, None, {
+            "firstName": (owner.get("firstName") or "").strip(), "lastName": (owner.get("lastName") or "").strip(),
+            "addressName": f"{street['name']} {address.number}", "cityCode": city["code"],
+            "streetCode": street["code"], "streetNumber": address.number, "zipCode": zip_code(zipcodes, address.number),
+            "phoneNumber": owner.get("phone"), "building": False, "comments": None, "entrance": None,
+            "apartmentNumber": None, "floor": None, "elevator": False, "defaultAddress": False,
+            "preferredPOSAreaNumber": None, "preferredPOSId": None,
+        })
+
+    def add_address(self, destination: Destination, timeout_ms: int) -> str:
+        """Saves a new address to the account, after the site's SMS popup: the
+        shopper types the code Shufersal texts them. Needs a visible page."""
+        assert destination.new_address is not None
+        if not self._page.evaluate(_SMS, [destination.new_address["phoneNumber"], timeout_ms]):
+            raise CartError(f"The SMS code to add {destination.label} to your Shufersal account wasn't entered")
+        added = self._post("/checkout/address/add", destination.new_address)
+        try:
+            return json.loads(added)["id"]
+        except (ValueError, KeyError, TypeError):
+            raise CartError(f"Shufersal didn't save the address {destination.label}")
+
+    def select_address(self, address_id: str, label: str) -> None:
+        """Delivers this cart to a saved address; stock follows it."""
+        self._post("/checkout/address/select-cart-address", {"addressCode": address_id})
+        selected = self._get_json("/checkout/address/getSelectedAddress") or {}
+        if selected.get("id") != address_id:
+            raise AddressError(f"Shufersal didn't switch the cart to {label}")
+
+    def fill(self, items: List[CartItem], address: str) -> FillReport:
+        """Adds every item the selected address's store sells, and reports what
+        the cart took. Stock is checked here, once, before anything is added."""
+        report = FillReport(address=address)
+        existing = self.lines()
+        report.existing = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity} for l in existing]
+        before = {line.code: line.quantity for line in existing}
+        sold = {}
+        for code, item in _by_code(items).items():
             if self.sells(code):
-                self.add(code, item["quantity"])
-                added[code] = item
+                # Adding sets the line's quantity, so a product already in the cart gets ours on top.
+                self.add(code, before.get(code, 0) + item["quantity"])
+                sold[code] = item
             else:
-                report.not_added.append(_entry(item, reason="not sold for delivery to this address"))
+                report.removed.append({**item, "reason": "not sold for delivery to this address"})
 
         lines = {line.code: line for line in self.lines()}
-        for code, item in added.items():
+        for code, item in sold.items():
             line = lines.get(code)
-            if line is None:
-                report.not_added.append(_entry(item, reason="the site didn't keep it in the cart"))
-            elif not line.in_stock or not line.price:
-                report.not_added.append(_entry(item, reason="out of stock at this address (left in the cart at 0)"))
-            else:
-                notes = []
-                if abs(line.quantity - item["quantity"]) > 1e-9:
-                    notes.append(f"the cart holds {line.quantity:g}, not {item['quantity']:g}")
-                if abs(line.price - item["cost"]) >= 0.01:
-                    # Typically a deal the cart doesn't show before login or checkout.
-                    notes.append(f"the cart charges {line.price:.2f}, not {item['cost']:.2f}")
-                report.added.append(_entry(item, site_code=code, site_quantity=line.quantity,
-                                           site_cost=line.price, notes=notes))
-        report.cart_id = self.cart_id()
+            if line is None or not line.in_stock or not line.price:
+                # The store sells it but has none now: out of the cart's total, so out of the list.
+                report.removed.append({**item, "reason": "out of stock at this address"})
+                continue
+            quantity = line.quantity - before.get(code, 0)
+            notes = []
+            if abs(quantity - item["quantity"]) > 1e-9:
+                notes.append(f"the cart holds {quantity:g}, not {item['quantity']:g}")
+            if abs(line.price - item["cost"]) >= 0.01 and code not in before:
+                # Typically a deal the cart only applies at checkout, or only to club members.
+                notes.append(f"the cart charges {line.price:.2f}, not {item['cost']:.2f}")
+            report.added.append({**item, "site_code": code, "site_quantity": quantity,
+                                 "site_cost": line.price, "notes": notes})
         return report
 
-    def set_address(self, address: AddressSettings) -> str:
-        city = pick(self._get_json(f"/assortment/cities/{quote(address.city)}"), address.city, "city")
-        street = pick(self._streets(city["code"], address.street), address.street, "street")
-        answer = self._post(f"/assortment/setAddress?city={quote(city['code'])}&street={quote(street['code'])}"
-                            f"&streetNumber={quote(address.number)}", {})
-        if answer.strip() != "true":
-            raise AddressError(f"Shufersal doesn't deliver to {street['name']} {address.number}, {city['name']}")
-        return f"{street['name']} {address.number}, {city['name']}"
-
-    def _streets(self, city_code: str, street: str) -> List[Dict[str, Any]]:
+    def _search(self, path: str, name: str) -> List[Dict[str, Any]]:
         # The site matches a prefix of its own spelling; when the full name finds
-        # nothing (word order, abbreviations), search by its longest word.
-        found = self._get_json(f"/assortment/streets/{quote(city_code)}/{quote(street)}")
-        if not found:
-            longest = max(_words(street), key=len, default=street)
-            found = self._get_json(f"/assortment/streets/{quote(city_code)}/{quote(longest)}")
-        return found
+        # nothing (word order, abbreviations, a name the site cut short), search
+        # by each word, longest first.
+        for query in [name] + sorted(_words(name), key=len, reverse=True):
+            found = self._get_json(f"{path}/{quote(query)}")
+            if found:
+                return found
+        return []
 
     def sells(self, code: str) -> bool:
         return self._get(f"/assortment/test/{quote(code)}").strip() == "true"
@@ -198,12 +294,6 @@ class ShufersalCart:
 
     def lines(self) -> List[CartLine]:
         return parse_cart(self._get("/cart/load"))
-
-    def cart_id(self) -> str:
-        cookie = next((c for c in self._page.context.cookies() if c["name"] == CART_COOKIE), None)
-        if cookie is None:
-            raise CartError("Shufersal didn't create a cart")
-        return cookie["value"]
 
     def _get(self, path: str) -> str:
         status, body = self._page.evaluate(_GET, path)
@@ -219,7 +309,7 @@ class ShufersalCart:
 
     def _post(self, path: str, body: dict) -> str:
         status, text = self._page.evaluate(_POST, [path, body])
-        if status != 200:
+        if not 200 <= status < 300:
             raise CartError(f"Shufersal answered {status} to POST {path}")
         return text
 
@@ -236,7 +326,3 @@ def _by_code(items: List[CartItem]) -> Dict[str, Dict[str, Any]]:
             merged[code] = {"barcode": item.barcode, "name": item.name, "quantity": item.quantity,
                             "quantity_unit": item.quantity_unit, "cost": item.cost}
     return merged
-
-
-def _entry(item: Dict[str, Any], **extra) -> Dict[str, Any]:
-    return {**item, **extra}
