@@ -2,7 +2,7 @@
 **Last Updated:** October 2026
 
 ## 1. The Checkout Experience (Post-MVP)
-*   *Status:* Shufersal solved. `--fill-cart` fills the shopper's own cart for the delivery address with a saved login session, and opens it on checkout, where the shopper picks a delivery hour and pays (see ARCHITECTURE_DECISIONS.md, section 3).
+*   *Status:* Shufersal solved. `--fill-cart` fills the shopper's own cart for the delivery address with a saved login session, and opens it on the cart summary, where the shopper checks it, picks a delivery hour and pays (see ARCHITECTURE_DECISIONS.md, section 3).
 *   *Remaining:* Rami Levy and other chains need their own adapters. Products that can't be bought for the address are removed, not replaced; checking stock before optimizing, so they're never picked, is the next step (see section 5). Removing products can drop a chain below its free-delivery threshold or minimum order; the delivery fee isn't recomputed. Checkout still needs our window, since only our browser holds the session.
 
 ## 2. Private Label Resolution

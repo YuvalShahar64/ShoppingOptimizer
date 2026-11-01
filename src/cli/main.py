@@ -16,8 +16,8 @@ format the NLP layer will produce from free text:
 --fill-cart also fills the shopper's own online cart at each chain with its
 part of the result (src/cart/; Shufersal only for now), delivered to the given
 address, takes products that can't be bought there off the result, adds a
-"cart" report to each chain, and opens each cart on checkout, where the shopper
-picks a delivery hour and pays. It needs a delivery address: cart.address in
+"cart" report to each chain, and opens each cart on its summary page, where the
+shopper checks it, picks a delivery hour and pays. It needs a delivery address: cart.address in
 config.json, or --city, --street and --house-number. --clear-cart first removes
 the lines already in the cart; without it they're kept and listed.
 """

@@ -21,7 +21,7 @@ flowchart TD
     F --> G[add what's sold, read cart back]
     G --> H[take unbuyable products out of the result]
     H --> I[terminal summary: address, what was<br/>already in the cart, removed, price notes]
-    I --> J[checkout window:<br/>pick a delivery hour, pay]
+    I --> J[window on the cart summary:<br/>check it, pick a delivery hour, pay]
 ```
 
 Everything except the windows runs in a hidden browser.

@@ -37,7 +37,10 @@ from src.config import AddressSettings
 
 HOME_URL = "https://www.shufersal.co.il/online/he/"
 LOGIN_URL = HOME_URL + "login"
-CHECKOUT_URL = HOME_URL + "miglog-checkout"
+# Where the shopper takes over: the cart summary, where they see the cart and
+# go straight on to a delivery hour and payment. Opening it directly saves a
+# click and a step.
+CHECKOUT_URL = HOME_URL + "cart/cartsummary"
 
 _TIMEOUT_MS = 60_000
 _OWN_PREFIX = "729000"

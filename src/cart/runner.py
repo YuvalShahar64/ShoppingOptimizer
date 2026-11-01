@@ -5,8 +5,8 @@ Puts the optimizer's result into the shopper's own online carts:
                                               # to `address`, fill the cart; products that
                                               # can't be bought there leave `result`
     summarize(result)                         # what's in each cart, and what was removed
-    open_checkout(handoffs, minutes)          # a window per cart, on checkout: the shopper
-                                              # picks a delivery hour and pays
+    open_checkout(handoffs, minutes)          # a window per cart, on its summary: the shopper
+                                              # checks it, picks a delivery hour and pays
 
 Each chain's login session (cookies, never a password) is kept under
 cart.session_directory, so the shopper logs in once. A window opens only when
@@ -138,7 +138,7 @@ def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify
                 page = context.new_page()
                 page.goto(handoff.url, wait_until="domcontentloaded", timeout=60_000)
                 windows.append((handoff, context, page))
-                notify(f"{handoff.chain_name}: your cart is open. Pick a delivery hour and pay.")
+                notify(f"{handoff.chain_name}: your cart is open. Check it, pick a delivery hour and pay.")
             waited = 0
             while waited < minutes * 60_000 and any(not page.is_closed() for _, _, page in windows):
                 _pause(windows)
