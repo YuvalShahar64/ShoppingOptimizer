@@ -1,4 +1,5 @@
 import json
+from urllib.parse import unquote
 
 import pytest
 
@@ -51,7 +52,7 @@ STREETS = [{"code": "jeak_9000", "name": "כהן לאונרד"}, {"code": "5c6d_
     ("רחוב כהן לאונרד", "jeak_9000"),
 ])
 def test_pick_matches_the_sites_spelling(wanted, code):
-    assert pick(STREETS, wanted, "street")["code"] == code
+    assert pick(STREETS, wanted, "street") == (next(s for s in STREETS if s["code"] == code), None)
 
 
 CITIES = [{"code": "3797", "name": "מודיעין עילית"}, {"code": "1200", "name": "מודיעין-מכבים-רעו"},
@@ -64,7 +65,25 @@ CITIES = [{"code": "3797", "name": "מודיעין עילית"}, {"code": "1200"
     ("תל אביב", "5000"),              # the only name holding all the words
 ])
 def test_pick_finds_a_city_the_site_spells_shorter_or_longer(wanted, code):
-    assert pick(CITIES, wanted, "city")["code"] == code
+    assert pick(CITIES, wanted, "city") == (next(c for c in CITIES if c["code"] == code), None)
+
+
+@pytest.mark.parametrize("candidates, wanted, code", [
+    (STREETS, "כהנ יעקב", "5c6d_9000"),
+    (STREETS, "יעקב כהנ", "5c6d_9000"),
+    ([{"code": "1", "name": "הרצל"}], "הרצלל", "1"),   # not a name the site cut short: too short for that
+    ([{"code": "9000", "name": "באר שבע"}, {"code": "9100", "name": "באר טוביה"}], "באר שבה", "9000"),
+])
+def test_pick_offers_the_closest_name_for_a_typo_with_a_note(candidates, wanted, code):
+    chosen, note = pick(candidates, wanted, "street")
+
+    assert chosen["code"] == code
+    assert note is not None and f'"{wanted}"' in note and f'"{chosen["name"]}"' in note
+
+
+def test_pick_refuses_a_name_unlike_any_it_knows():
+    with pytest.raises(AddressError, match="הרצל"):
+        pick(STREETS, "הרצל", "street")
 
 
 def test_pick_refuses_a_partial_match_and_lists_the_candidates():
@@ -96,6 +115,8 @@ def test_parse_cart_reads_every_line_including_the_last():
 def test_parse_cart_of_an_empty_cart():
     assert parse_cart(cart_html()) == []
 
+
+SITE_CITIES = [{"code": "9000", "name": "באר שבע"}, {"code": "9100", "name": "באר טוביה"}]
 
 HOME = {"id": "111", "firstName": "ישראל ", "lastName": "ישראלי", "phone": "0500000000", "defaultAddress": True,
         "city": {"code": "9000", "name": "באר שבע"}, "street": {"code": "5c6d_9000", "name": "כהן יעקב"},
@@ -130,10 +151,11 @@ class FakeSite:
         return self.get(arg)
 
     def get(self, path):
+        # Like the site, cities and streets are found by a prefix of their name.
         if path.startswith("/assortment/cities/"):
-            return 200, json.dumps([{"code": "9000", "name": "באר שבע"}])
+            return 200, json.dumps(self._starting(SITE_CITIES, path))
         if path.startswith("/assortment/streets/"):
-            return 200, json.dumps(STREETS)
+            return 200, json.dumps(self._starting(STREETS, path))
         if path.startswith("/assortment/zipcodes/"):
             return 200, json.dumps([{"code": "8437400", "fromNumber": 0, "toNumber": 9999}])
         if path.startswith("/assortment/test/"):
@@ -147,6 +169,11 @@ class FakeSite:
                                               out_of_stock=code in self.out_of_stock, name=f"name {code}")
                                     for code, qty in self.cart.items()))
         return 404, "Not Found"
+
+    @staticmethod
+    def _starting(names, path):
+        prefix = unquote(path.rsplit("/", 1)[1])
+        return [n for n in names if n["name"].startswith(prefix)]
 
     def post(self, path, body):
         if path == "/checkout/address/add":
@@ -198,6 +225,19 @@ def test_a_missing_address_is_added_with_the_default_addresss_name_and_phone():
         "firstName": "ישראל", "lastName": "ישראלי", "phoneNumber": "0500000000", "cityCode": "9000",
         "streetCode": "jeak_9000", "streetNumber": "7", "zipCode": "8437400", "defaultAddress": False}
     assert site.selected == "333"
+
+
+def test_a_misspelled_city_and_street_are_found_by_their_closest_names_with_notes():
+    destination = ShufersalCart(FakeSite()).find_address(AddressSettings(city="באר שבה", street="כהנ יעקב",
+                                                                         number="10"))
+
+    assert destination.saved_id == "111" and destination.label == "כהן יעקב 10, באר שבע"
+    assert len(destination.notes) == 2
+    assert '"באר שבה"' in destination.notes[0] and '"כהנ יעקב"' in destination.notes[1]
+
+
+def test_an_exact_address_has_no_notes():
+    assert ShufersalCart(FakeSite()).find_address(ADDRESS).notes == []
 
 
 def test_no_address_is_added_without_the_sms_code():
@@ -257,7 +297,8 @@ def test_fill_leaves_what_was_already_in_the_cart_and_reports_it():
     report = ShufersalCart(site).fill([item("7290000060880", 2, 10.0)], "x")
 
     assert site.cart == {"P_99": 1, "P_60880": 3}
-    assert [e["site_code"] for e in report.existing] == ["P_99", "P_60880"]
+    assert [(e["site_code"], e["site_quantity"], e["in_stock"]) for e in report.existing] == [
+        ("P_99", 1, True), ("P_60880", 1, True)]
     assert report.existing[0]["name"] == "name P_99"
     assert report.added[0]["site_quantity"] == 2 and report.added[0]["notes"] == []
 

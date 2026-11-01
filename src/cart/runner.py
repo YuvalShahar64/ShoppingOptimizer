@@ -32,6 +32,8 @@ from src.config import AddressSettings, settings
 ADAPTERS = {"Shufersal": ShufersalCart}
 
 Notify = Callable[[str], None]
+# Asks the shopper a yes/no question.
+Confirm = Callable[[str], bool]
 
 
 @dataclass
@@ -42,11 +44,13 @@ class Handoff:
     session: Path
 
 
-def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optional[Notify] = None) -> List[Handoff]:
+def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optional[Notify] = None,
+               confirm: Optional[Confirm] = None) -> List[Handoff]:
     """Fills the account's cart of each chain of an optimizer result. An address
-    the site doesn't know raises AddressError; other failures are reported in
-    the chain's "cart" entry."""
+    the site doesn't know, or a closest match the shopper doesn't confirm,
+    raises AddressError; other failures are reported in the chain's "cart" entry."""
     notify = notify or _to_stderr
+    confirm = confirm or _ask
     wait_ms = settings.cart.checkout_window_minutes * 60_000
     handoffs = []
     with sync_playwright() as playwright:
@@ -61,6 +65,7 @@ def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optiona
                 _log_in(playwright, adapter, session, chain["chain_name"], wait_ms, notify)
                 with _cart(playwright, adapter, session, headless=True) as cart:
                     destination = cart.find_address(address)
+                _confirm_address(destination, chain["chain_name"], confirm)
                 address_id = destination.saved_id
                 if address_id is None:
                     notify(f"{chain['chain_name']}: adding {destination.label} to your account. "
@@ -70,6 +75,7 @@ def fill_carts(result: Dict[str, Any], address: AddressSettings, notify: Optiona
                 with _cart(playwright, adapter, session, headless=True) as cart:
                     cart.select_address(address_id, destination.label)
                     report = cart.fill(cart_items(chain), destination.label)
+                report.address_notes = destination.notes
             except AddressError:
                 raise
             except (CartError, PlaywrightError) as error:
@@ -94,16 +100,21 @@ def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
         if cart["status"] not in ("filled", "empty"):
             notify(f"{name}: {cart['message']}")
             continue
-        notify(f"{name}: {len(cart['added'])} products in your cart for delivery to {cart['address']}, "
-               f"₪{cart['site_subtotal']:.2f} at the site's prices.")
+        notify(f"{name}: delivery to {cart['address']}.")
+        for note in cart["address_notes"]:
+            notify(f"  ! {note} (you confirmed it).")
+        if cart["existing"]:
+            notify(f"  Your cart already had {len(cart['existing'])} lines before this run. "
+                   f"They're left as they are, so they'll be ordered too:")
+            for line in cart["existing"]:
+                stock = "" if line["in_stock"] else " (out of stock here: it won't be delivered)"
+                notify(f"    {line['name'] or line['site_code']} x{line['site_quantity']:g}{stock}")
+        notify(f"  Added {len(cart['added'])} products, ₪{cart['site_subtotal']:.2f} at the site's prices.")
         for removed in cart["removed"]:
             notify(f"  Removed from the list: {removed['name']} ({removed['reason']}).")
         for added in cart["added"]:
             for note in added["notes"]:
                 notify(f"  {added['name']}: {note}.")
-        if cart["existing"]:
-            names = ", ".join(e["name"] or e["site_code"] for e in cart["existing"])
-            notify(f"  Already in your cart before this run, left as is: {names}.")
 
 
 def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify] = None) -> None:
@@ -131,6 +142,13 @@ def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify
                 context.storage_state(path=str(handoff.session))
         finally:
             browser.close()
+
+
+def _confirm_address(destination, chain_name: str, confirm: Confirm) -> None:
+    """An address inferred from one the site doesn't know is used only if the shopper says so."""
+    if destination.notes and not confirm(
+            f"{chain_name}: {'; '.join(destination.notes)}. Deliver to {destination.label}? [y/N] "):
+        raise AddressError(f"Delivery to {destination.label} wasn't confirmed")
 
 
 def _log_in(playwright, adapter, session: Path, chain_name: str, wait_ms: int, notify: Notify) -> None:
@@ -188,6 +206,15 @@ def _pause(windows) -> None:
                 return
             except PlaywrightError:
                 pass
+
+
+def _ask(question: str) -> bool:
+    # On stderr, since stdout carries the JSON result. No answer (or no
+    # terminal) means no.
+    sys.stderr.buffer.write(question.encode("utf-8"))
+    sys.stderr.flush()
+    answer = sys.stdin.readline().strip().lower()
+    return answer in ("y", "yes", "כ", "כן")
 
 
 def _to_stderr(message: str) -> None:

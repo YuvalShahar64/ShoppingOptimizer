@@ -23,9 +23,10 @@ shufersal_7290000000022 -> P_22.
 """
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from src.cart.base import AddressError, CartError, CartItem, CartLine, FillReport
@@ -62,6 +63,12 @@ _SMS = """([phone, ms]) => new Promise((resolve) => {
 
 # Street names the shopper may write in full that the site abbreviates or omits.
 _STREET_WORDS = {"שדרות": "שד", "שד'": "שד", "רחוב": "", "רח'": "", "רח": ""}
+# How similar (0-1) a name the site knows must be to the one written to be
+# offered as what the shopper meant; a typo scores about 0.85, another street far less.
+_CLOSE_ENOUGH = 0.6
+# The site keeps long city names cut short ("מודיעין-מכבים-רעו", 17 letters);
+# a shorter name that starts the one written is a different place or a typo.
+_CUT_SHORT_FROM = 15
 
 
 def site_code(barcode: str) -> str:
@@ -71,27 +78,38 @@ def site_code(barcode: str) -> str:
     return "P_" + code
 
 
-def pick(candidates: List[Dict[str, Any]], wanted: str, what: str) -> Dict[str, Any]:
-    """The candidate named `wanted`: exactly, else with the same words in any
-    order ("יעקב כהן" is filed as "כהן יעקב"), else a name the site cut short
-    ("מודיעין-מכבים-רעו"), else the only name holding all the words
-    ("תל אביב - יפו")."""
+def pick(candidates: List[Dict[str, Any]], wanted: str, what: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    """The candidate named `wanted`, and None: exactly, else with the same words
+    in any order ("יעקב כהן" is filed as "כהן יעקב"), else a name the site cut
+    short ("מודיעין-מכבים-רעו"), else the only name holding all the words
+    ("תל אביב - יפו"). Failing those, the most similar name, if close enough
+    (a typo: "כהנ יעקב"), with a note saying so, for the shopper to confirm."""
     target = _words(wanted)
     joined = " ".join(target)
     tiers = [
         lambda words: words == target,
         lambda words: sorted(words) == sorted(target),
-        lambda words: joined.startswith(" ".join(words)) and len(" ".join(words)) >= 0.8 * len(joined),
+        lambda words: (len(" ".join(words)) >= _CUT_SHORT_FROM and joined.startswith(" ".join(words))),
     ]
     for matches in tiers:
         found = [c for c in candidates if matches(_words(c["name"]))]
         if found:
-            return found[0]
+            return found[0], None
     containing = [c for c in candidates if set(target) <= set(_words(c["name"]))]
     if len(containing) == 1:
-        return containing[0]
+        return containing[0], None
+    # Several names hold all the words ("מודיעין"): that's ambiguous, not a typo.
+    if candidates and not containing:
+        closest = max(candidates, key=lambda c: _similarity(c["name"], wanted))
+        if _similarity(closest["name"], wanted) >= _CLOSE_ENOUGH:
+            return closest, f"Shufersal has no {what} \"{wanted}\"; the closest is \"{closest['name']}\""
     names = ", ".join(c["name"] for c in candidates) or "none"
     raise AddressError(f"Shufersal doesn't know the {what} \"{wanted}\" (closest: {names})")
+
+
+def _similarity(name: str, wanted: str) -> float:
+    # Word order doesn't count: the site files "יעקב כהן" as "כהן יעקב".
+    return SequenceMatcher(None, " ".join(sorted(_words(name))), " ".join(sorted(_words(wanted)))).ratio()
 
 
 def _words(name: str) -> List[str]:
@@ -170,6 +188,9 @@ class Destination:
     label: str
     saved_id: Optional[str]
     new_address: Optional[Dict[str, Any]]
+    # Set when the city or street was inferred from a name the site doesn't
+    # know; the shopper confirms it before it's used.
+    notes: List[str] = field(default_factory=list)
 
 
 class ShufersalCart:
@@ -196,16 +217,17 @@ class ShufersalCart:
 
     def find_address(self, address: AddressSettings) -> Destination:
         """The account's saved address matching `address`, or the one to add."""
-        city = pick(self._search("/assortment/cities", address.city), address.city, "city")
-        street = pick(self._search(f"/assortment/streets/{quote(city['code'])}", address.street),
-                      address.street, "street")
+        city, city_note = pick(self._search("/assortment/cities", address.city), address.city, "city")
+        street, street_note = pick(self._search(f"/assortment/streets/{quote(city['code'])}", address.street),
+                                   address.street, "street")
+        notes = [note for note in (city_note, street_note) if note]
         label = f"{street['name']} {address.number}, {city['name']}"
         saved = self._get_json("/checkout/address/list")
         for entry in saved:
             if ((entry.get("city") or {}).get("code") == city["code"]
                     and (entry.get("street") or {}).get("code") == street["code"]
                     and str(entry.get("streetNumber")).strip() == address.number.strip()):
-                return Destination(label, entry["id"], None)
+                return Destination(label, entry["id"], None, notes)
         # A new address gets the name and phone of the account's default one.
         owner = next((a for a in saved if a.get("defaultAddress")), saved[0] if saved else None)
         if owner is None:
@@ -219,7 +241,7 @@ class ShufersalCart:
             "phoneNumber": owner.get("phone"), "building": False, "comments": None, "entrance": None,
             "apartmentNumber": None, "floor": None, "elevator": False, "defaultAddress": False,
             "preferredPOSAreaNumber": None, "preferredPOSId": None,
-        })
+        }, notes)
 
     def add_address(self, destination: Destination, timeout_ms: int) -> str:
         """Saves a new address to the account, after the site's SMS popup: the
@@ -245,7 +267,8 @@ class ShufersalCart:
         the cart took. Stock is checked here, once, before anything is added."""
         report = FillReport(address=address)
         existing = self.lines()
-        report.existing = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity} for l in existing]
+        report.existing = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity,
+                            "in_stock": l.in_stock and bool(l.price)} for l in existing]
         before = {line.code: line.quantity for line in existing}
         sold = {}
         for code, item in _by_code(items).items():
@@ -275,14 +298,23 @@ class ShufersalCart:
         return report
 
     def _search(self, path: str, name: str) -> List[Dict[str, Any]]:
-        # The site matches a prefix of its own spelling; when the full name finds
-        # nothing (word order, abbreviations, a name the site cut short), search
-        # by each word, longest first.
-        for query in [name] + sorted(_words(name), key=len, reverse=True):
-            found = self._get_json(f"{path}/{quote(query)}")
-            if found:
-                return found
-        return []
+        # The site matches a prefix of its own spelling, so the full name can
+        # find nothing (word order, abbreviations, a name the site cut short, a
+        # typo). Then each word is searched, dropping its last letters until it
+        # finds something ("כהנ" -> "כה"), so the names a typo is closest to
+        # are among the candidates.
+        found = self._get_json(f"{path}/{quote(name)}")
+        if found:
+            return found
+        merged: Dict[str, Dict[str, Any]] = {}
+        for word in _words(name):
+            for end in range(len(word), 1, -1):
+                hits = self._get_json(f"{path}/{quote(word[:end])}")
+                if hits:
+                    for candidate in hits:
+                        merged.setdefault(candidate["code"], candidate)
+                    break
+        return list(merged.values())
 
     def sells(self, code: str) -> bool:
         return self._get(f"/assortment/test/{quote(code)}").strip() == "true"

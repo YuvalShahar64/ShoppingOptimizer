@@ -1,7 +1,30 @@
 import copy
 
-from src.cart.base import remove_products
-from src.cart.runner import summarize
+import pytest
+
+from src.cart.base import AddressError, remove_products
+from src.cart.runner import _confirm_address, summarize
+from src.cart.shufersal import Destination
+
+INFERRED = Destination("כהן יעקב 10, באר שבע", "111", None,
+                       ['Shufersal has no street "כהנ יעקב"; the closest is "כהן יעקב"'])
+
+
+def test_an_inferred_address_is_asked_about_and_used_when_confirmed():
+    questions = []
+
+    _confirm_address(INFERRED, "שופרסל", lambda q: questions.append(q) or True)
+
+    assert len(questions) == 1 and "כהנ יעקב" in questions[0] and "Deliver to כהן יעקב 10, באר שבע?" in questions[0]
+
+
+def test_an_inferred_address_the_shopper_declines_stops_the_run():
+    with pytest.raises(AddressError, match="wasn't confirmed"):
+        _confirm_address(INFERRED, "שופרסל", lambda q: False)
+
+
+def test_an_exact_address_isnt_asked_about():
+    _confirm_address(Destination("x", "111", None), "שופרסל", lambda q: pytest.fail("asked"))
 
 
 def product(barcode, cost):
@@ -57,17 +80,24 @@ def test_summary_names_the_address_removed_products_notes_and_existing_lines():
     result = copy.deepcopy(RESULT)
     result["chains"][0]["cart"] = {
         "status": "filled", "address": "כהן יעקב 10, באר שבע", "site_subtotal": 21.8,
+        "address_notes": ['Shufersal has no street "כהנ יעקב"; the closest is "כהן יעקב"'],
         "added": [{"name": "חומוס", "notes": ["the cart charges 21.80, not 19.80"]}],
         "removed": [{"name": "חלב 3%", "reason": "not sold for delivery to this address"}],
-        "existing": [{"site_code": "P_99", "name": "קוטג'"}],
+        "existing": [{"site_code": "P_99", "name": "קוטג' תנובה 5%", "site_quantity": 3.0, "in_stock": False},
+                     {"site_code": "P_60880", "name": "ספגטי", "site_quantity": 2.0, "in_stock": True}],
     }
 
-    text = "\n".join(messages(result))
+    lines = messages(result)
+    text = "\n".join(lines)
 
-    assert "1 products in your cart for delivery to כהן יעקב 10, באר שבע, ₪21.80" in text
+    assert lines[0] == "שופרסל: delivery to כהן יעקב 10, באר שבע."
+    assert '! Shufersal has no street "כהנ יעקב"; the closest is "כהן יעקב" (you confirmed it).' in lines[1]
+    assert "Your cart already had 2 lines before this run" in text
+    assert "קוטג' תנובה 5% x3 (out of stock here: it won't be delivered)" in text
+    assert text.count("ספגטי x2") == 1 and "ספגטי x2 (" not in text
+    assert "Added 1 products, ₪21.80" in text
     assert "Removed from the list: חלב 3% (not sold for delivery to this address)" in text
     assert "חומוס: the cart charges 21.80, not 19.80" in text
-    assert "Already in your cart before this run, left as is: קוטג'" in text
 
 
 def test_summary_passes_on_an_unsupported_chains_message():

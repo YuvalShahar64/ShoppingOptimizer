@@ -11,7 +11,8 @@ class CartError(Exception):
 
 
 class AddressError(CartError):
-    """The delivery address can't be found on the chain's site."""
+    """The delivery address can't be found on the chain's site, or the shopper
+    didn't confirm the closest one it knows."""
 
 
 @dataclass(frozen=True)
@@ -40,16 +41,20 @@ class CartLine:
 @dataclass
 class FillReport:
     address: str
+    # How the address was inferred from one the site doesn't know, as the shopper confirmed.
+    address_notes: List[str] = field(default_factory=list)
     added: List[Dict[str, Any]] = field(default_factory=list)
     # Products that can't be bought for this address; they're taken out of the result.
     removed: List[Dict[str, Any]] = field(default_factory=list)
-    # Lines that were in the account's cart before this run; left as they are.
+    # Lines that were in the account's cart before this run; left as they are,
+    # so they're ordered too (those in stock).
     existing: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "status": "filled" if self.added else "empty",
             "address": self.address,
+            "address_notes": self.address_notes,
             "site_subtotal": round(sum(a["site_cost"] or 0 for a in self.added), 2),
             "added": self.added,
             "removed": self.removed,
