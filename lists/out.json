@@ -1,0 +1,511 @@
+{
+  "status": "partial",
+  "summary": {
+    "chains_used": 1,
+    "delivery_total": 35.9,
+    "groceries_total": 219.05,
+    "grand_total": 254.95,
+    "deal_savings": 1.0
+  },
+  "chains": [
+    {
+      "chain_id": "7290027600007",
+      "chain_name": "שופרסל",
+      "branch_name": "שופרסל ONLINE",
+      "prices_date": "2026-11-01",
+      "delivery_fee": 35.9,
+      "free_delivery": false,
+      "subtotal": 219.05,
+      "deal_savings": 1.0,
+      "items": [
+        {
+          "item": "עגבניות",
+          "cost": 13.35,
+          "products": [
+            {
+              "barcode": "shufersal_7290000000022",
+              "name": "עגבניה",
+              "quantity": 1.5,
+              "quantity_unit": "kg",
+              "unit_price": 8.9,
+              "cost": 13.35
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "מלפפונים",
+          "cost": 8.9,
+          "products": [
+            {
+              "barcode": "shufersal_7290000000046",
+              "name": "מלפפון",
+              "quantity": 1.0,
+              "quantity_unit": "kg",
+              "unit_price": 8.9,
+              "cost": 8.9
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "אורז",
+          "cost": 11.9,
+          "products": [
+            {
+              "barcode": "7290000211442",
+              "name": "אורז פרסי קלאסי סוגת 1 ק\"ג",
+              "quantity": 1,
+              "quantity_unit": "packages",
+              "unit_price": 11.9,
+              "cost": 11.9
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "טונה",
+          "cost": 25.9,
+          "products": [
+            {
+              "barcode": "7290005287251",
+              "name": "טונה סטארקיסט רביעיות במים",
+              "quantity": 1,
+              "quantity_unit": "packages",
+              "unit_price": 25.9,
+              "cost": 25.9
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "חומוס",
+          "cost": 33.0,
+          "products": [
+            {
+              "barcode": "7290109351025",
+              "name": "צבר חומוס טחינה 400 גר",
+              "quantity": 2,
+              "quantity_unit": "packages",
+              "unit_price": 16.5,
+              "cost": 33.0
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "טחינה",
+          "cost": 32.9,
+          "products": [
+            {
+              "barcode": "7290001216057",
+              "name": "טחינה אלארז 1 ק\"ג",
+              "quantity": 1,
+              "quantity_unit": "packages",
+              "unit_price": 32.9,
+              "cost": 32.9
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "ביסלי",
+          "cost": 15.8,
+          "products": [
+            {
+              "barcode": "7290111568206",
+              "name": "ביסלי פארטי מיקס 150 גרם",
+              "quantity": 2,
+              "quantity_unit": "packages",
+              "unit_price": 7.9,
+              "cost": 15.8
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "נייר טואלט",
+          "cost": 32.9,
+          "products": [
+            {
+              "barcode": "7290000262031",
+              "name": "נייר טואלט דו שכבתי לבבות מולט 32 גלילים",
+              "quantity": 1,
+              "quantity_unit": "packages",
+              "unit_price": 32.9,
+              "cost": 32.9
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "קוקה קולה",
+          "cost": 25.5,
+          "products": [
+            {
+              "barcode": "7290110115845",
+              "name": "קוקה קולה מוגז 1.5 ליטר",
+              "quantity": 3,
+              "quantity_unit": "packages",
+              "unit_price": 8.5,
+              "cost": 25.5
+            }
+          ],
+          "notes": []
+        },
+        {
+          "item": "תה ירוק",
+          "cost": 18.9,
+          "products": [
+            {
+              "barcode": "4009300522935",
+              "name": "פומפדור תה ירוק עם לימונית ולואיזה",
+              "quantity": 1,
+              "quantity_unit": "packages",
+              "unit_price": 18.9,
+              "cost": 18.9
+            }
+          ],
+          "notes": []
+        }
+      ],
+      "cart": {
+        "status": "filled",
+        "address": "דרך המשחררים 2, באר שבע",
+        "address_notes": [],
+        "site_subtotal": 219.05,
+        "added": [
+          {
+            "barcode": "shufersal_7290000000022",
+            "name": "עגבניה",
+            "quantity": 1.5,
+            "quantity_unit": "kg",
+            "cost": 13.35,
+            "site_code": "P_22",
+            "site_quantity": 1.5,
+            "site_cost": 13.35,
+            "notes": []
+          },
+          {
+            "barcode": "shufersal_7290000000046",
+            "name": "מלפפון",
+            "quantity": 1.0,
+            "quantity_unit": "kg",
+            "cost": 8.9,
+            "site_code": "P_46",
+            "site_quantity": 1.0,
+            "site_cost": 8.9,
+            "notes": []
+          },
+          {
+            "barcode": "7290000211442",
+            "name": "אורז פרסי קלאסי סוגת 1 ק\"ג",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 11.9,
+            "site_code": "P_211442",
+            "site_quantity": 1.0,
+            "site_cost": 11.9,
+            "notes": []
+          },
+          {
+            "barcode": "7290005287251",
+            "name": "טונה סטארקיסט רביעיות במים",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 25.9,
+            "site_code": "P_5287251",
+            "site_quantity": 1.0,
+            "site_cost": 25.9,
+            "notes": []
+          },
+          {
+            "barcode": "7290109351025",
+            "name": "צבר חומוס טחינה 400 גר",
+            "quantity": 2,
+            "quantity_unit": "packages",
+            "cost": 33.0,
+            "site_code": "P_7290109351025",
+            "site_quantity": 2.0,
+            "site_cost": 33.0,
+            "notes": []
+          },
+          {
+            "barcode": "7290001216057",
+            "name": "טחינה אלארז 1 ק\"ג",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 32.9,
+            "site_code": "P_1216057",
+            "site_quantity": 1.0,
+            "site_cost": 32.9,
+            "notes": []
+          },
+          {
+            "barcode": "7290111568206",
+            "name": "ביסלי פארטי מיקס 150 גרם",
+            "quantity": 2,
+            "quantity_unit": "packages",
+            "cost": 15.8,
+            "site_code": "P_7290111568206",
+            "site_quantity": 2.0,
+            "site_cost": 15.8,
+            "notes": []
+          },
+          {
+            "barcode": "7290000262031",
+            "name": "נייר טואלט דו שכבתי לבבות מולט 32 גלילים",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 32.9,
+            "site_code": "P_262031",
+            "site_quantity": 1.0,
+            "site_cost": 32.9,
+            "notes": []
+          },
+          {
+            "barcode": "7290110115845",
+            "name": "קוקה קולה מוגז 1.5 ליטר",
+            "quantity": 3,
+            "quantity_unit": "packages",
+            "cost": 25.5,
+            "site_code": "P_7290110115845",
+            "site_quantity": 3.0,
+            "site_cost": 25.5,
+            "notes": []
+          },
+          {
+            "barcode": "4009300522935",
+            "name": "פומפדור תה ירוק עם לימונית ולואיזה",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 18.9,
+            "site_code": "P_4009300522935",
+            "site_quantity": 1.0,
+            "site_cost": 18.9,
+            "notes": []
+          }
+        ],
+        "removed": [
+          {
+            "barcode": "shufersal_7290005610127",
+            "name": "תפוח אדמה גורמה לבן",
+            "quantity": 1.0,
+            "quantity_unit": "kg",
+            "cost": 9.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "shufersal_7290002069041",
+            "name": "חזה עוף טרי ארוז פרימה",
+            "quantity": 1.0,
+            "quantity_unit": "kg",
+            "cost": 41.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290000042015",
+            "name": "חלב 3% מהדרין שקית 1 ל",
+            "quantity": 2,
+            "quantity_unit": "packages",
+            "cost": 12.82,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290102394821",
+            "name": "נעם גבינה צהובה פרוסה 28% טרה 200 גרם",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 20.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290000045771",
+            "name": "יוגורט תנובה כד 4% שומן 3 ליטר",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 35.2,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290020216717",
+            "name": "פיתות 10 יחידות אנג'ל 1 ק\"ג",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 13.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290118428374",
+            "name": "מארז במבה חטיף בוטנים 6*40 גרם",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 17.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290104961878",
+            "name": "שמפו קרטין לשיער שעבר החלקה 400 מ\"ל נטורל",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 29.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290011876494",
+            "name": "שניצל עוף ותירס מאמא עוף 750 גרם",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 39.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290116538686",
+            "name": "קורנפלקס דבש תלמה 448 גרם",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 19.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290002331421",
+            "name": "מים מינרלים נביעות 6*755 מ\"ל",
+            "quantity": 2,
+            "quantity_unit": "packages",
+            "cost": 39.8,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "7290101114352",
+            "name": "מאגדת 5 שלגון וניל ושוקולד בלונדי",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 24.9,
+            "reason": "not sold for delivery to this address"
+          },
+          {
+            "barcode": "8801055724284",
+            "name": "קפה נמס מגורען טסטר צויס בריסטה 200 גר",
+            "quantity": 1,
+            "quantity_unit": "packages",
+            "cost": 39.9,
+            "reason": "not sold for delivery to this address"
+          }
+        ],
+        "existing": [],
+        "cleared": [
+          {
+            "site_code": "P_5287251",
+            "name": "נתחי טונה במים",
+            "site_quantity": 1.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_7290111568206",
+            "name": "ביסלי פארטי מיקס",
+            "site_quantity": 2.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_7290110115845",
+            "name": "קוקה קולה",
+            "site_quantity": 3.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_4009300522935",
+            "name": "תה ירוק לימונית ולואיזה",
+            "site_quantity": 1.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_262031",
+            "name": "נייר טואלט",
+            "site_quantity": 1.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_46",
+            "name": "מלפפון",
+            "site_quantity": 1.0,
+            "in_stock": true
+          },
+          {
+            "site_code": "P_22",
+            "name": "עגבניה",
+            "site_quantity": 1.5,
+            "in_stock": true
+          }
+        ]
+      }
+    }
+  ],
+  "unavailable_items": [
+    {
+      "item": "תפוחי אדמה",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "חזה עוף",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "חלב בשקית",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "גבינה צהובה",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "יוגורט",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "פיתות",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "במבה",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "שמפו",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "שניצל",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "קורנפלקס",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "מים מינרלים",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "שלגון",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    },
+    {
+      "item": "קפה נמס",
+      "reason": "not_in_stock",
+      "message": "שופרסל can't deliver it to this address"
+    }
+  ],
+  "warnings": []
+}
