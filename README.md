@@ -2,7 +2,7 @@
 
 A CLI that takes a grocery list and outputs the cheapest way to split the basket across Israeli supermarket chains as JSON.
 
-> **Status:** The data pipeline downloads the online branches' prices and promotions for Rami Levy and Shufersal into a local SQLite database. The optimizer prices a basket at each chain, deals included, and finds the exact cheapest split with delivery fees. The CLI runs it on a basket file of structured lines (`--basket`). Free-text lists (`--list`) wait for the NLP layer, which isn't built yet.
+> **Status:** The data pipeline downloads the online branches' prices and promotions for Rami Levy and Shufersal into a local SQLite database. The optimizer prices a basket at each chain, deals included, and finds the exact cheapest split with delivery fees. The CLI runs it on a basket file of structured lines (`--basket`). With `--fill-cart` it also fills the shopper's Shufersal cart and opens it for checkout. Free-text lists (`--list`) wait for the NLP layer, which isn't built yet.
 
 ## Setup
 
@@ -13,6 +13,7 @@ python -m venv venv
 venv\Scripts\activate          # Windows
 # source venv/bin/activate     # macOS / Linux
 pip install -r requirements-dev.txt
+python -m playwright install chromium   # the browser that fills online carts (--fill-cart)
 copy .env.example .env         # Windows; `cp` on macOS / Linux
 ```
 
@@ -21,6 +22,7 @@ copy .env.example .env         # Windows; `cp` on macOS / Linux
 - **`config.json`** holds the tunable settings, loaded and validated at startup by `src/config.py` (`from src.config import settings`); an unknown or misspelled key is an error.
   - `scraper`: target chains, online-branch and store-brand keywords, the download folder, how many days of files to fetch.
   - `database`: the database file and its sync safety threshold.
+  - `cart`: the delivery `address` (`city`, `street`, `number`; `null` = give it on the command line) how long a window waits for you to log in, type an SMS code or check out (`checkout_window_minutes`), and where login sessions are kept (`session_directory`).
   - `optimizer`: the weight step for weighed items (0.5 kg), the oldest prices still used (`max_price_age_days`), and per chain under `delivery`: the delivery `fee`, an optional `free_delivery_threshold` and `min_order`, whether you are a `club_member`, and the `member_fee` members pay instead.
 - **`.env`** holds secrets (`ANTHROPIC_API_KEY`). It is git-ignored; `.env.example` is the committed template. Variables already set in your environment take precedence over `.env`.
 
@@ -37,6 +39,14 @@ copy .env.example .env         # Windows; `cp` on macOS / Linux
    ```bash
    python -m src.cli.main --basket examples/basket.json
    ```
+
+3. Optionally, put the result in the chains' online carts (Shufersal only for now):
+
+   ```bash
+   python -m src.cli.main --basket examples/basket.json --fill-cart --city "באר שבע" --street "יעקב כהן" --house-number 10
+   ```
+
+   Your cart on the chain's site is filled for that delivery address, and a window opens on the cart summary: check it, pick a delivery hour and pay. The first run asks you to log in once, and a new address needs the SMS code the site sends. Without `--city`/`--street`/`--house-number`, `cart.address` in `config.json` is used. See [Cart filling](#cart-filling).
 
 The result is printed as JSON on stdout; errors go to stderr. Exit codes: `0` a result (`success` or `partial`), `1` an `error` result (nothing buyable, or no chains meet their minimum order), `2` bad input or no database. `--db PATH` uses another database file.
 
@@ -90,6 +100,7 @@ An optional `brand` limits the line to that brand. Without one, any brand serves
 - Money is in NIS. `unit_price` is the regular shelf price, per kg for weighed products and per package otherwise. `cost` is what those units cost, deals included.
 - `deal` shows the promotion used on those units, what it saved against the regular price, and `limit_per_order` if it has one. Units of the same product bought with and without a deal are listed as separate rows.
 - `notes` explain a line that couldn't be bought exactly (e.g. "2 L instead of 1.5 L: no packs add up exactly").
+- `cart` (with `--fill-cart`) reports per chain what its site took: `status` (`filled`, `empty`, `error`, or `unsupported` for chains without an adapter yet), the `address` as the site spells it, `address_notes` if it was inferred from a name the site doesn't know (and confirmed), `site_subtotal`, the `added` products with the site's quantity and price (`site_quantity`, `site_cost`) and `notes` where they differ from the result (a deal may apply only at checkout or to club members), the `removed` ones with the `reason` (not sold for delivery to this address, out of stock there), which are also taken out of `items` and the totals, the `existing` lines that were already in the cart (`site_quantity`, `in_stock`), which are left there and so ordered too, and the `cleared` lines `--clear-cart` removed.
 - `warnings` list chains left out because their prices are too old, and limited deals counted on more than one line.
 
 ## How it works
@@ -98,7 +109,20 @@ An optional `brand` limits the line to that brand. Without one, any brand serves
 2. **Line cost per chain** (`src/optimizer/purchase.py`): the cheapest way to buy the line there. Pack sizes can be mixed to reach the requested amount exactly (2 L as 2 x 1 L); if nothing adds up exactly, the smallest amount above it. Deals are applied within the line ("2 for 10", "2+1", % off, sale price per kg), only when cheaper than the regular price, active today, within their limit per order, one deal per unit, and member-only deals only where `club_member` is set. A line never buys more than asked just to reach a deal.
 3. **The split** (`src/optimizer/core.py`): an exact mixed-integer program (scipy / HiGHS) chooses which chain buys each line so groceries plus delivery cost the least. A chain's delivery fee is paid once if it's used, waived above its free-delivery threshold, and a used chain must reach its minimum order. On the same price, the chain listed first wins, so results are deterministic.
 
+4. **Cart filling** (`src/cart/`, with `--fill-cart`): see below.
+
 Known limits (deals across lines, unsupported deal types, hand-set delivery fees) are in [docs/OPEN_PROBLEMS_AND_FEATURES.md](docs/OPEN_PROBLEMS_AND_FEATURES.md).
+
+## Cart filling
+
+`--fill-cart` puts each chain's share of the result into the shopper's own cart on the chain's site (`src/cart/runner.py`), using Playwright's Chromium. The shopper only picks a delivery hour and pays:
+
+1. **Login, once.** Each chain's login session (its cookies, never a password) is kept in `cart.session_directory` (`data/sessions/`, not committed). Without a valid session, a window opens on the site's login page; it closes by itself once the shopper is in. Later runs reuse the session.
+2. **Delivery address.** A hidden browser matches the address to the site's spelling ("יעקב כהן" is filed as "כהן יעקב", "שדרות" as "שד", "מודיעין-מכבים-רעות" as "מודיעין-מכבים-רעו"). A name it still can't find (a typo: "כהנ יעקב") is replaced by the most similar one the site knows, and the run asks you to confirm it before going on; an answer other than `y` stops it. It then looks for the address among the account's saved addresses. If it's there, the cart is switched to it silently. If not, it's added to the account with the name and phone of the default address. The site requires an SMS code for that, so a window opens with the site's own code popup; after that one time, runs to that address are silent. An address the site doesn't know stops the run with exit code 2 and the closest names. Stock differs between delivery zones, even within a city, so the address comes before anything else.
+3. **Stock, checked once.** Each product is checked against the selected address's store. Products it doesn't sell are taken out of the result (a basket line left with none moves to `unavailable_items`, and the totals are updated); the rest are added by site code (Shufersal: `P_` + the barcode without a `729000` prefix and the zeros after it, e.g. `7290000060880` -> `P_60880`, `7290005287251` -> `P_5287251`; other barcodes whole), weighed ones in kilos. The cart is then read back; a product it dropped or holds at 0 is removed the same way. Lines already in the account's cart are left as they are, and a product already there gets the new quantity on top. With `--clear-cart` they're removed first, one by one (the site's own "empty cart" button doesn't keep the cart empty).
+4. **Summary, then checkout.** Before any window opens, the terminal lists per chain the address (and how it was inferred), the lines that were already in the cart (with their quantity, and whether they're out of stock), what was added and removed and why, price or quantity differences, and the cart's total with the delivery fee (the site may still apply more deals of its own at checkout). Then a window opens on the chain's cart summary, where the shopper checks the cart, picks a delivery hour and pays.
+
+Requests are sent from inside the site's page with its own session and CSRF token, the way the site's scripts send them. Only Shufersal has an adapter so far (`src/cart/shufersal.py`); other chains get `"status": "unsupported"`. A one-page design overview with a flow diagram is in [docs/CART_FILLING.md](docs/CART_FILLING.md).
 
 ## Database
 
@@ -144,6 +168,7 @@ docs/            Architecture decisions and open problems
 examples/        A sample basket file
 src/cli/         Typer entry point
 src/optimizer/   Basket lines, offers, line costs with deals, and the solver
+src/cart/        Filling the chains' online carts with a result (Playwright)
 src/nlp/         (planned) LLM parsing of free-text lists into basket lines
 src/db/          Pydantic models and SQLite storage / per-branch sync
 src/pipeline/    Download, parse and load of chain price and promotion files
