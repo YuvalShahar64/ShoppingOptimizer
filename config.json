@@ -17,5 +17,10 @@
       "RamiLevy": {"fee": 35.90, "free_delivery_threshold": null, "min_order": null, "club_member": false, "member_fee": 29.90},
       "Shufersal": {"fee": 35.90, "free_delivery_threshold": null, "min_order": null, "club_member": false, "member_fee": null}
     }
+  },
+  "cart": {
+    "address": null,
+    "checkout_window_minutes": 30,
+    "session_directory": "data/sessions"
   }
 }

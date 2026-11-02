@@ -12,6 +12,14 @@ format the NLP layer will produce from free text:
      {"kind": "counted",  "item": "ביצים L", "barcodes": ["7290000000001"], "count": 2}]
 
 --list (free text) needs the NLP layer, which doesn't exist yet.
+
+--fill-cart also fills the shopper's own online cart at each chain with its
+part of the result (src/cart/; Shufersal only for now), delivered to the given
+address, takes products that can't be bought there off the result, adds a
+"cart" report to each chain, and opens each cart on its summary page, where the
+shopper checks it, picks a delivery hour and pays. It needs a delivery address: cart.address in
+config.json, or --city, --street and --house-number. --clear-cart first removes
+the lines already in the cart; without it they're kept and listed.
 """
 import json
 import sys
@@ -21,7 +29,9 @@ from typing import List, NoReturn, Optional
 import typer
 from pydantic import TypeAdapter, ValidationError
 
-from src.config import settings
+from src.cart import runner
+from src.cart.base import AddressError
+from src.config import AddressSettings, settings
 from src.db.database import DatabaseManager
 from src.optimizer.basket import BasketLine
 from src.optimizer.core import optimize
@@ -43,11 +53,23 @@ def main(
     db_path: Optional[Path] = typer.Option(
         None, "--db", help="The SQLite database (default: database.path in config.json)."
     ),
+    fill_cart: bool = typer.Option(
+        False, "--fill-cart", help="Fill the chains' online carts and open them for checkout (Shufersal only for now)."
+    ),
+    city: Optional[str] = typer.Option(None, "--city", help="Delivery city (default: cart.address in config.json)."),
+    street: Optional[str] = typer.Option(None, "--street", help="Delivery street."),
+    house_number: Optional[str] = typer.Option(None, "--house-number", help="Delivery house number."),
+    clear_cart: bool = typer.Option(
+        False, "--clear-cart", help="With --fill-cart: first remove the lines already in your cart."
+    ),
 ) -> None:
     if (basket is None) == (grocery_list is None):
         _fail("Give exactly one of --basket or --list.")
+    if clear_cart and not fill_cart:
+        _fail("--clear-cart only works with --fill-cart.")
     if grocery_list is not None:
         _fail("--list needs the NLP layer, which isn't built yet. Use --basket with basket lines.")
+    address = _address(city, street, house_number) if fill_cart else None
 
     lines = _read_basket(basket)  # type: ignore[arg-type]  # not None: checked above
     path = db_path or settings.database.db_path
@@ -59,9 +81,29 @@ def main(
             _fail(f"The database at {path} has no prices. Run the data pipeline first: python -m src.pipeline.updater")
         result = optimize(build_offers(db, lines))
 
+    handoffs = []
+    if address is not None and result["status"] != "error":
+        try:
+            handoffs = runner.fill_carts(result, address, clear=clear_cart)
+        except AddressError as error:
+            _fail(str(error))
+        runner.summarize(result)
     _write_json(result)
+    runner.open_checkout(handoffs, settings.cart.checkout_window_minutes)
     if result["status"] == "error":
         raise typer.Exit(1)
+
+
+def _address(city: Optional[str], street: Optional[str], number: Optional[str]) -> AddressSettings:
+    given = [city, street, number]
+    if any(given) and not all(given):
+        _fail("Give all of --city, --street and --house-number, or none (to use cart.address in config.json).")
+    if all(given):
+        return AddressSettings(city=city, street=street, number=number)
+    if settings.cart.address is None:
+        _fail("--fill-cart needs a delivery address: set cart.address in config.json, "
+              "or give --city, --street and --house-number.")
+    return settings.cart.address
 
 
 def _read_basket(path: Path) -> List[BasketLine]:

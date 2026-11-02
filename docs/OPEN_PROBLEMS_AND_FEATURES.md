@@ -2,8 +2,9 @@
 **Last Updated:** October 2026
 
 ## 1. The Checkout Experience (Post-MVP)
-*   *Current State:* The bot outputs a JSON payload.
-*   *Future Target:* Generate direct deep-links to prepopulated supermarket carts, or use browser automation (like Playwright) to actively inject the basket into the user's logged-in supermarket accounts.
+*   *Status:* Shufersal solved. `--fill-cart` fills the shopper's own cart for the delivery address with a saved login session, and opens it on the cart summary, where the shopper checks it, picks a delivery hour and pays (see ARCHITECTURE_DECISIONS.md, section 3).
+*   *Shufersal only:* Cart filling works only for Shufersal (`ADAPTERS` in `src/cart/runner.py`); every other chain in a result is reported as `"status": "unsupported"`, and its share has to be bought by hand. It should support every chain in `scraper.target_chains` (today Rami Levy is the missing one, and each chain added under section 9 will need its own adapter too). An adapter has to cover the same steps as `ShufersalCart`: login session, finding/adding/selecting the delivery address, stock check, adding and reading back, clearing lines, and the cart page to open.
+*   *Remaining:* Products that can't be bought for the address are removed, not replaced; checking stock before optimizing, so they're never picked, is the next step (see section 5). Removing products can drop a chain below its free-delivery threshold or minimum order; the delivery fee isn't recomputed. Checkout still needs our window, since only our browser holds the session.
 
 ## 2. Private Label Resolution
 *   *Status:* Planned. Store brands are now stored and marked (`is_private_label`) instead of excluded, and compete as normal candidates unless the shopper names another brand. Because they don't share barcodes, they are matched across chains through the NLP-assigned `canonical_category` (see ARCHITECTURE_DECISIONS.md, section 5).
@@ -19,6 +20,7 @@
 ## 5. Out of Stock / Substitutions
 *   *Partly solved:* An item no chain can serve no longer breaks the optimization: it is left out and reported with the reason, and the rest of the list is optimized. A missing pack size is made up from other sizes (2 x 1 L for 2 L).
 *   *Still open:* Suggesting a real substitute (another product type, when the item is missing altogether) through the NLP layer.
+*   *Next: check stock before optimizing.* A chain's online price file covers the whole chain, but each delivery address is served by one store that carries only part of it. In a 23-line Shufersal test basket for a Be'er Sheva address, 14 products weren't sold there; 9 of them are sold for a Tel Aviv address. Today these are found only while filling the cart, and are then removed (see section 1). Instead, the candidate products of each line should be checked for the delivery address before optimizing (Shufersal answers this before login: `GET /assortment/test/<code>`), so the optimizer picks only products the store sells and can fall back to another product or chain. The answers can be cached per address for the day; the cart filling's own stock check then becomes a last safety check.
 
 ## 6. Promotions & Club Prices
 *   *Problem:* V1 prices every item at its regular shelf price. Chains also publish promotion files (multi-buy deals like "2 for 20 NIS", percentage discounts, club-member prices), which are often where the real savings are.
