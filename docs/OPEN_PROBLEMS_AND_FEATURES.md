@@ -7,8 +7,8 @@
 *   *Remaining:* Products that can't be bought for the address are removed, not replaced; checking stock before optimizing, so they're never picked, is the next step (see section 5). Removing products can drop a chain below its free-delivery threshold or minimum order; the delivery fee isn't recomputed. Checkout still needs our window, since only our browser holds the session.
 
 ## 2. Private Label Resolution
-*   *Status:* Planned. Store brands are now stored and marked (`is_private_label`) instead of excluded, and compete as normal candidates unless the shopper names another brand. Because they don't share barcodes, they are matched across chains through the NLP-assigned `canonical_category` (see ARCHITECTURE_DECISIONS.md, section 5).
-*   *Remaining risk:* Matching quality depends on categorization: a store brand assigned the wrong category is compared against the wrong products. Store brands whose name doesn't mention the chain aren't recognized as store brands; that only affects the "brand" filter, not their price competition.
+*   *Status:* Store brands are stored and marked (`is_private_label`). In V1 they are matched across chains by the links in the shopper's personal product list (ARCHITECTURE_DECISIONS.md, section 5), written by hand.
+*   *Remaining risk:* A wrong link prices the shopper's product against the wrong item. Category-based matching of store brands is deferred with the category fallback.
 
 ## 3. Delivery Polygon Accuracy
 *   *Problem:* City-level matching will yield false positives (e.g., a branch might deliver to North Tel Aviv but not Jaffa). 
@@ -19,7 +19,7 @@
 
 ## 5. Out of Stock / Substitutions
 *   *Partly solved:* An item no chain can serve no longer breaks the optimization: it is left out and reported with the reason, and the rest of the list is optimized. A missing pack size is made up from other sizes (2 x 1 L for 2 L).
-*   *Still open:* Suggesting a real substitute (another product type, when the item is missing altogether) through the NLP layer.
+*   *Still open:* Suggesting a real substitute (LLM call, confirmed by the shopper) when none of the entry's preferred products is available. Example: the shopper lists Tnuva and Yotvata 3% milk, the chosen chain has neither, and the LLM suggests Tara 3%. When the optimizer finds a chain that serves the line, it builds the cart there. Whether that makes economic sense is the open part: if the rest of the cart is at one chain, opening a cart at another for one item may not pay off, so the options are to offer a substitute at the chosen chain or to drop the item. The optimizer would need to weigh this against the extra delivery cost.
 *   *Next: check stock before optimizing.* A chain's online price file covers the whole chain, but each delivery address is served by one store that carries only part of it. In a 23-line Shufersal test basket for a Be'er Sheva address, 14 products weren't sold there; 9 of them are sold for a Tel Aviv address. Today these are found only while filling the cart, and are then removed (see section 1). Instead, the candidate products of each line should be checked for the delivery address before optimizing (Shufersal answers this before login: `GET /assortment/test/<code>`), so the optimizer picks only products the store sells and can fall back to another product or chain. The answers can be cached per address for the day; the cart filling's own stock check then becomes a last safety check.
 
 ## 6. Promotions & Club Prices
@@ -30,7 +30,7 @@
     *   *Unsupported deal shapes:* basket-total discounts, minimum-purchase deals, "buy from group A, get B discounted", and deals whose description doesn't match their numbers are stored with the reason but not applied.
 
 ## 7. Item Quantities
-*   *Status:* Solved in the optimizer. Basket lines carry a kind and an amount (kilos, pack size x count, or packages; `src/optimizer/basket.py`), and quantity deals use them. Remaining: the NLP layer must produce these lines from free text (ARCHITECTURE_DECISIONS.md, section 5).
+*   *Status:* Solved in the optimizer. Basket lines carry a kind and an amount (kilos, pack size x count, or packages; `src/optimizer/basket.py`), and quantity deals use them. Remaining: the free-text layer must split a typed line into amount and keyword (ARCHITECTURE_DECISIONS.md, section 5); regex or LLM is undecided.
 
 ## 8. Search Scalability
 *   *Status:* Solved. The brute-force search was replaced by an exact integer program (scipy / HiGHS), which solves a 70-line list across both chains in milliseconds and scales to many more stores.
@@ -38,3 +38,13 @@
 ## 9. Expand Chain Coverage
 *   *Current State:* V1 ingests only Shufersal and Rami Levy, the two chains whose dedicated online branch publishes its own price files.
 *   *Future Target:* Once the MVP is fully functional with Shufersal and Rami Levy, the data pipeline needs to be scaled to ingest all other Israeli supermarket chains (Victory, Tiv Taam, Mega, Carrefour, etc.), handling their specific XML edge cases.
+
+## 10. Personal Product List
+*   *Current State:* Planned. One hand-edited JSON file per user, entries with keywords and per-chain barcode links.
+*   *Open:*
+    *   *Required fields:* whether `size` is required for packaged products. It makes linking much more reliable (pack size is the best filter), at the cost of one more field to enter.
+    *   *Onboarding:* build the list from the products the shopper already buys (e.g., a collection of receipts), including grouping receipt lines and linking them to each chain's products.
+    *   *Resolving `needs_info` entries:* offer candidate store products to confirm.
+    *   *Link upkeep:* a linked barcode that disappears from `shopping.db` must be reported, not silently dropped.
+    *   *Multi-user storage:* a database instead of one file per user, once there are several users or cross-user queries.
+    *   *Category fallback:* the catalogue-wide categorization pass, for items the shopper never bought.
