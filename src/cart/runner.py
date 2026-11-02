@@ -115,7 +115,10 @@ def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
             for line in cart["existing"]:
                 stock = "" if line["in_stock"] else " (out of stock here: it won't be delivered)"
                 notify(f"    {line['name'] or line['site_code']} x{line['site_quantity']:g}{stock}")
-        notify(f"  Added {len(cart['added'])} products, ₪{cart['site_subtotal']:.2f} at the site's prices.")
+        fee = chain.get("delivery_fee") or 0
+        delivery = f"₪{fee:.2f} delivery" if fee else "free delivery"
+        notify(f"  Added {len(cart['added'])} products, ₪{cart['site_subtotal']:.2f} at the site's prices + {delivery} "
+               f"= ₪{cart['site_subtotal'] + fee:.2f} (the site may apply more deals at checkout).")
         for removed in cart["removed"]:
             notify(f"  Removed from the list: {removed['name']} ({removed['reason']}).")
         for added in cart["added"]:

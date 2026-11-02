@@ -36,7 +36,7 @@ RESULT = {
     "summary": {"chains_used": 1, "delivery_total": 35.9, "groceries_total": 30.0, "grand_total": 65.9,
                 "deal_savings": 0},
     "chains": [{
-        "chain_id": "7290027600007", "chain_name": "שופרסל", "subtotal": 30.0,
+        "chain_id": "7290027600007", "chain_name": "שופרסל", "subtotal": 30.0, "delivery_fee": 35.9,
         "items": [
             {"item": "חלב", "cost": 6.0, "products": [product("milk", 6.0)]},
             {"item": "פסטה", "cost": 24.0, "products": [product("spaghetti", 13.0), product("penne", 11.0)]},
@@ -96,9 +96,21 @@ def test_summary_names_the_address_removed_products_notes_and_existing_lines():
     assert "Your cart already had 2 lines before this run" in text
     assert "קוטג' תנובה 5% x3 (out of stock here: it won't be delivered)" in text
     assert text.count("ספגטי x2") == 1 and "ספגטי x2 (" not in text
-    assert "Added 1 products, ₪21.80" in text
+    assert ("Added 1 products, ₪21.80 at the site's prices + ₪35.90 delivery = ₪57.70 "
+            "(the site may apply more deals at checkout)." in text)
     assert "Removed from the list: חלב 3% (not sold for delivery to this address)" in text
     assert "חומוס: the cart charges 21.80, not 19.80" in text
+
+
+def test_summary_says_when_delivery_is_free():
+    result = copy.deepcopy(RESULT)
+    result["chains"][0]["delivery_fee"] = 0
+    result["chains"][0]["cart"] = {
+        "status": "filled", "address": "x", "site_subtotal": 400.0, "address_notes": [], "added": [], "removed": [],
+        "existing": [], "cleared": [],
+    }
+
+    assert any("₪400.00 at the site's prices + free delivery = ₪400.00" in m for m in messages(result))
 
 
 def test_summary_lists_the_lines_clear_cart_removed():
