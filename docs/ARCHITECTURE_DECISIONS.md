@@ -33,7 +33,7 @@
 *   **Secrets:** `ANTHROPIC_API_KEY` is read from the environment or a git-ignored `.env` file (template: `.env.example`).
 
 ## 5. Personal Product List & Free-Text Matching
-The shopper's own list of products is what turns free text into basket lines. It is built per user, not derived from the whole catalogue.
+The shopper's own list of products is what turns free text into basket lines. It is built per user, not derived from the whole catalogue. The whole flow, from onboarding to cart filling, with a diagram: `docs/SHOPPING_FLOW.md`. The list stores every chain's barcode, not stock: stock depends on the delivery address and changes daily, so it is checked on every run. A typed line's amount takes one of the basket-line forms (`weighed`, `packaged` or `counted`; `src/optimizer/basket.py`).
 
 1.  **Personal Product List.** One JSON file per user (`schema_version` at the top, stable ids). Each entry has:
     *   `keywords`: a list of the words the shopper types for it (e.g., "סבון", "סבון ידים").
