@@ -22,5 +22,8 @@
     "address": null,
     "checkout_window_minutes": 30,
     "session_directory": "data/sessions"
+  },
+  "stock": {
+    "cache_directory": "data/stock"
   }
 }
