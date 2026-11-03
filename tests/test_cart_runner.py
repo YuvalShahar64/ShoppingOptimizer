@@ -3,28 +3,32 @@ import copy
 import pytest
 
 from src.cart.base import AddressError, remove_products
-from src.cart.runner import _confirm_address, summarize
-from src.cart.shufersal import Destination
+from src.cart.interact import confirm_address
+from src.cart.runner import summarize
 
-INFERRED = Destination("כהן יעקב 10, באר שבע", "111", None,
-                       ['Shufersal has no street "כהנ יעקב"; the closest is "כהן יעקב"'])
+LABEL = "כהן יעקב 10, באר שבע"
+NOTES = ['Shufersal has no street "כהנ יעקב"; the closest is "כהן יעקב"']
 
 
 def test_an_inferred_address_is_asked_about_and_used_when_confirmed():
     questions = []
 
-    _confirm_address(INFERRED, "שופרסל", lambda q: questions.append(q) or True)
+    confirm_address("שופרסל", LABEL, NOTES, lambda q: questions.append(q) or True)
 
     assert len(questions) == 1 and "כהנ יעקב" in questions[0] and "Deliver to כהן יעקב 10, באר שבע?" in questions[0]
 
 
 def test_an_inferred_address_the_shopper_declines_stops_the_run():
     with pytest.raises(AddressError, match="wasn't confirmed"):
-        _confirm_address(INFERRED, "שופרסל", lambda q: False)
+        confirm_address("שופרסל", LABEL, NOTES, lambda q: False)
 
 
 def test_an_exact_address_isnt_asked_about():
-    _confirm_address(Destination("x", "111", None), "שופרסל", lambda q: pytest.fail("asked"))
+    confirm_address("שופרסל", "x", [], lambda q: pytest.fail("asked"))
+
+
+def test_an_address_confirmed_earlier_in_the_run_isnt_asked_again():
+    confirm_address("שופרסל", LABEL, NOTES, lambda q: pytest.fail("asked"), confirmed={LABEL})
 
 
 def product(barcode, cost):

@@ -7,8 +7,10 @@ For each line, in order:
 1. the products it points at (its category or barcodes)   -> else no_match
 2. of those, the ones of the line's brand, if it names one -> else brand_not_sold
 3. their current prices at any chain                       -> else not_sold
-4. at chains whose prices are fresh                        -> else stale_data
-5. in a form the line can be bought in                     -> else unit_mismatch
+4. where the chain delivers them to the shopper's address  -> else not_in_stock
+   (the line's `unavailable`, set by the stock check)
+5. at chains whose prices are fresh                        -> else stale_data
+6. in a form the line can be bought in                     -> else unit_mismatch
 
 Each offer carries the chain's deals on that product that apply today: active
 on today's date, and member-only deals only where the configured club
@@ -28,6 +30,7 @@ REASONS = {
     "no_match": "We couldn't find anything matching this item",
     "brand_not_sold": "No chain sells this item from the brand you asked for",
     "not_sold": "This product exists, but no chain sells it right now",
+    "not_in_stock": "Not sold for delivery to your address",
     "stale_data": "Only chains with outdated prices sell this",
     "unit_mismatch": "Sold, but not in the form you asked for (by weight / in measurable packs / per package)",
 }
@@ -119,6 +122,9 @@ def _plans_for(db: DatabaseManager, line: BasketLine, fresh: set, today: datetim
     listings = db.listings([p["barcode"] for p in products])
     if not listings:
         return {}, "not_sold"
+    listings = [row for row in listings if row["barcode"] not in line.unavailable.get(row["chain_id"], ())]
+    if not listings:
+        return {}, "not_in_stock"
 
     deals = _deals(db, [row["barcode"] for row in listings if row["chain_id"] in fresh], today)
     by_chain: Dict[str, List[Offer]] = {}

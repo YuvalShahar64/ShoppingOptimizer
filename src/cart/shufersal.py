@@ -1,12 +1,14 @@
 """
 Fills the shopper's own cart on shufersal.co.il, logged in with a saved session
-(see src/cart/runner.py).
+(see src/cart/runner.py), and answers which products the store delivering to
+an address sells, as a guest (see src/stock/).
 
 Every request is sent from inside a page of the site, with the page's own
 CSRF token and cookies, the way the site's scripts send them:
     GET  /assortment/cities/<name>                       -> [{code, name}]
     GET  /assortment/streets/<city code>/<prefix>        -> [{code, name}]
     GET  /assortment/zipcodes/<city code>/<street code>  -> [{code, fromNumber, toNumber}]
+    POST /assortment/setAddress?city=&street=&streetNumber=   a guest's delivery address
     GET  /checkout/address/list                          -> the account's saved addresses
     POST /checkout/address/add                           a new saved address (needs an SMS code)
     POST /checkout/address/select-cart-address           {addressCode}: deliver this cart there
@@ -194,6 +196,17 @@ class _CartParser(HTMLParser):
 
 
 @dataclass
+class Resolved:
+    """An address as the site knows it: its city and street records, the house
+    number, a label, and notes for the parts inferred from a misspelling."""
+    city: Dict[str, Any]
+    street: Dict[str, Any]
+    number: str
+    label: str
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
 class Destination:
     """The delivery address on the site: a saved address of the account, or the
     one to add (`saved_id` None)."""
@@ -227,13 +240,31 @@ class ShufersalCart:
     def wait(self, ms: int) -> None:
         self._page.wait_for_timeout(ms)
 
-    def find_address(self, address: AddressSettings) -> Destination:
-        """The account's saved address matching `address`, or the one to add."""
+    def resolve_address(self, address: AddressSettings) -> Resolved:
+        """`address` in the site's own spelling and codes, with a note for each
+        part inferred from a name the site doesn't know."""
         city, city_note = pick(self._search("/assortment/cities", address.city), address.city, "city")
         street, street_note = pick(self._search(f"/assortment/streets/{quote(city['code'])}", address.street),
                                    address.street, "street")
-        notes = [note for note in (city_note, street_note) if note]
-        label = f"{street['name']} {address.number}, {city['name']}"
+        return Resolved(city, street, address.number, f"{street['name']} {address.number}, {city['name']}",
+                        [note for note in (city_note, street_note) if note])
+
+    def set_zone(self, resolved: Resolved) -> None:
+        """Sets the delivery address for this browser, without logging in, so
+        stock answers are for that address's store."""
+        answer = self._post(f"/assortment/setAddress?city={quote(resolved.city['code'])}"
+                            f"&street={quote(resolved.street['code'])}&streetNumber={quote(resolved.number)}", {})
+        if answer.strip() != "true":
+            raise AddressError(f"Shufersal doesn't deliver to {resolved.label}")
+
+    def sold(self, barcodes: List[str]) -> Dict[str, bool]:
+        """Whether the store delivering to the current address sells each barcode."""
+        return {barcode: self.sells(site_code(barcode)) for barcode in barcodes}
+
+    def find_address(self, address: AddressSettings) -> Destination:
+        """The account's saved address matching `address`, or the one to add."""
+        resolved = self.resolve_address(address)
+        city, street, notes, label = resolved.city, resolved.street, resolved.notes, resolved.label
         saved = self._get_json("/checkout/address/list")
         for entry in saved:
             if ((entry.get("city") or {}).get("code") == city["code"]
@@ -275,9 +306,9 @@ class ShufersalCart:
             raise AddressError(f"Shufersal didn't switch the cart to {label}")
 
     def fill(self, items: List[CartItem], address: str, clear: bool = False) -> FillReport:
-        """Adds every item the selected address's store sells, and reports what
-        the cart took. Stock is checked here, once, before anything is added.
-        With `clear`, the lines already in the cart are removed first."""
+        """Adds every item, and reports what the cart took. Stock was checked
+        before optimizing (src/stock/); reading the cart back is the last safety
+        check. With `clear`, the lines already in the cart are removed first."""
         report = FillReport(address=address)
         existing = self.lines()
         described = [{"site_code": l.code, "name": l.name, "site_quantity": l.quantity,
@@ -287,20 +318,16 @@ class ShufersalCart:
             report.cleared = [d for d in described if d["site_code"] not in {l.code for l in existing}]
         report.existing = [d for d in described if d["site_code"] in {l.code for l in existing}]
         before = {line.code: line.quantity for line in existing}
-        sold = {}
-        for code, item in _by_code(items).items():
-            if self.sells(code):
-                # Adding sets the line's quantity, so a product already in the cart gets ours on top.
-                self.add(code, before.get(code, 0) + item["quantity"])
-                sold[code] = item
-            else:
-                report.removed.append({**item, "reason": "not sold for delivery to this address"})
+        wanted = _by_code(items)
+        for code, item in wanted.items():
+            # Adding sets the line's quantity, so a product already in the cart gets ours on top.
+            self.add(code, before.get(code, 0) + item["quantity"])
 
         lines = {line.code: line for line in self.lines()}
-        for code, item in sold.items():
+        for code, item in wanted.items():
             line = lines.get(code)
             if line is None or not line.in_stock or not line.price:
-                # The store sells it but has none now: out of the cart's total, so out of the list.
+                # Out of the cart's total, so out of the list.
                 report.removed.append({**item, "reason": "out of stock at this address"})
                 continue
             quantity = line.quantity - before.get(code, 0)

@@ -146,6 +146,9 @@ class FakeSite:
         self.added = []
         # Lines the site refuses to remove.
         self.sticky = set()
+        # Site codes asked about with /assortment/test, and the guest's address.
+        self.asked = []
+        self.zone = None
 
     def evaluate(self, script, arg=None):
         if script == _LOGGED_IN:
@@ -168,6 +171,7 @@ class FakeSite:
         if path.startswith("/assortment/zipcodes/"):
             return 200, json.dumps([{"code": "8437400", "fromNumber": 0, "toNumber": 9999}])
         if path.startswith("/assortment/test/"):
+            self.asked.append(path.rsplit("/", 1)[1])
             return 200, json.dumps(path.rsplit("/", 1)[1] in self.sold)
         if path == "/checkout/address/list":
             return 200, json.dumps(self.addresses)
@@ -195,6 +199,9 @@ class FakeSite:
         return [n for n in names if n["name"].startswith(prefix)]
 
     def post(self, path, body):
+        if path.startswith("/assortment/setAddress?"):
+            self.zone = path.split("?", 1)[1]
+            return 200, "true"
         if path == "/checkout/address/add":
             self.added.append(body)
             entry = {"id": "333", "city": {"code": body["cityCode"]}, "street": {"code": body["streetCode"]},
@@ -255,6 +262,17 @@ def test_a_misspelled_city_and_street_are_found_by_their_closest_names_with_note
     assert '"באר שבה"' in destination.notes[0] and '"כהנ יעקב"' in destination.notes[1]
 
 
+def test_a_guest_sets_the_resolved_address_and_asks_per_barcode():
+    site = FakeSite(sold=("P_60880",))
+    cart = ShufersalCart(site)
+
+    cart.set_zone(cart.resolve_address(ADDRESS))
+
+    assert site.zone == "city=9000&street=5c6d_9000&streetNumber=10"
+    assert cart.sold(["7290000060880", "7290000042015"]) == {"7290000060880": True, "7290000042015": False}
+    assert site.asked == ["P_60880", "P_42015"]
+
+
 def test_an_exact_address_has_no_notes():
     assert ShufersalCart(FakeSite()).find_address(ADDRESS).notes == []
 
@@ -283,19 +301,17 @@ def test_a_selection_the_site_didnt_make_is_an_address_error():
         ShufersalCart(FakeSite()).select_address("999", "somewhere")
 
 
-def test_fill_adds_what_the_store_sells_and_removes_the_rest():
-    site = FakeSite(sold=("P_60880", "P_22"), prices={"P_60880": 13.0, "P_22": 13.35})
+def test_fill_adds_every_item_without_asking_about_stock():
+    # Stock was checked before optimizing (src/stock/); fill only adds and reads back.
+    site = FakeSite(prices={"P_60880": 13.0, "P_22": 13.35})
 
     report = ShufersalCart(site).fill(
-        [item("7290000060880", 2, 13.0), item("7290000042015"), item("shufersal_7290000000022", 1.5, 13.35, "kg")],
-        "כהן יעקב 10, באר שבע")
+        [item("7290000060880", 2, 13.0), item("shufersal_7290000000022", 1.5, 13.35, "kg")], "כהן יעקב 10, באר שבע")
 
-    assert site.cart == {"P_60880": 2, "P_22": 1.5}
+    assert site.cart == {"P_60880": 2, "P_22": 1.5} and site.asked == []
     assert [(a["site_code"], a["site_cost"], a["notes"]) for a in report.added] == [
         ("P_60880", 13.0, []), ("P_22", 13.35, [])]
-    assert [(r["barcode"], r["reason"]) for r in report.removed] == [
-        ("7290000042015", "not sold for delivery to this address")]
-    assert report.as_dict()["site_subtotal"] == 26.35
+    assert report.removed == [] and report.as_dict()["site_subtotal"] == 26.35
 
 
 def test_fill_removes_items_the_cart_dropped_or_holds_out_of_stock():

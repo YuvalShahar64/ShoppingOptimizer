@@ -197,3 +197,48 @@ def test_a_chains_deal_never_applies_at_another_chain(db):
     with_deals(db, RAMI, promotion("p1", ["tnuva"], price=10.0))
 
     assert costs(build_offers(db, [milk(brand="tnuva")], today=TODAY))["שופרסל"] == 13.8
+
+
+# Stock marks (set by the stock check, src/stock/): a product a chain doesn't
+# deliver to the shopper's address is skipped at that chain only.
+
+def eggs_line(**unavailable):
+    return CountedLine(item="ביצים", barcodes=["eggs"], count=1,
+                       unavailable={chain: ["eggs"] for chain in unavailable.values()})
+
+
+def test_a_product_marked_at_one_chain_is_still_offered_at_the_other(db):
+    assert costs(build_offers(db, [eggs_line(at=SHUFERSAL.chain_id)], today=TODAY)) == {"רמי לוי": 14.0}
+
+
+def test_a_line_marked_at_every_chain_that_sells_it_is_not_in_stock(db):
+    line = CountedLine(item="ביצים", barcodes=["eggs"], count=1,
+                       unavailable={RAMI.chain_id: ["eggs"], SHUFERSAL.chain_id: ["eggs"]})
+
+    table = build_offers(db, [line], today=TODAY)
+
+    assert reasons(table) == {"ביצים": "not_in_stock"} and REASONS["not_in_stock"]
+
+
+def test_a_category_line_skips_only_the_marked_product(db):
+    # Shufersal sells only Tnuva in this category; with it marked there, only Rami Levy can serve the line.
+    line = milk(unavailable={SHUFERSAL.chain_id: ["tnuva"]})
+
+    assert set(costs(build_offers(db, [line], today=TODAY))) == {"רמי לוי"}
+
+
+def test_the_optimizer_moves_a_marked_product_to_the_chain_that_has_it(db):
+    from src.optimizer.core import optimize
+    line = PackagedLine(item="חלב 3%", barcodes=["tnuva"], pack_size=1, unit="ליטר", count=2,
+                        unavailable={SHUFERSAL.chain_id: ["tnuva"]})
+
+    unmarked = optimize(build_offers(db, [line.model_copy(update={"unavailable": {}})], today=TODAY))
+    marked = optimize(build_offers(db, [line], today=TODAY))
+
+    assert [c["chain_id"] for c in unmarked["chains"]] == [SHUFERSAL.chain_id]  # cheaper there
+    assert [c["chain_id"] for c in marked["chains"]] == [RAMI.chain_id]
+
+
+def test_a_stock_mark_must_name_the_lines_own_barcodes():
+    with pytest.raises(ValidationError, match="aren't the line's"):
+        CountedLine(item="ביצים", barcodes=["eggs"], count=1, unavailable={RAMI.chain_id: ["milk"]})

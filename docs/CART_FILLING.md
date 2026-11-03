@@ -6,7 +6,8 @@
 
 ```mermaid
 flowchart TD
-    A[optimize basket] --> B{saved session<br/>still logged in?}
+    A0[stock check at the address<br/>docs/STOCK_CHECK.md] --> A[optimize basket]
+    A --> B{saved session<br/>still logged in?}
     B -- no --> B1[login window<br/>shopper logs in once] --> C
     B -- yes --> C[match address to the site's spelling]
     C --> C0{exact match?}
@@ -17,9 +18,8 @@ flowchart TD
     D -- no --> D1[SMS window: site texts a code,<br/>shopper types it, address added] --> E
     D -- yes --> E[select it for the cart]
     E --> E1[--clear-cart: remove the earlier lines]
-    E1 --> F[stock check per product<br/>at that address]
-    F --> G[add what's sold, read cart back]
-    G --> H[take unbuyable products out of the result]
+    E1 --> G[add the products, read the cart back]
+    G --> H[safety check: take products the cart<br/>dropped or holds at 0 out of the result]
     H --> I[terminal summary: address, what was<br/>already in the cart, removed, price notes]
     I --> J[window on the cart summary:<br/>check it, pick a delivery hour, pay]
 ```
@@ -31,7 +31,8 @@ Everything except the windows runs in a hidden browser.
 | File | Role |
 |---|---|
 | `src/cart/runner.py` | Orchestration: session, windows, address confirmation, summary, checkout |
-| `src/cart/shufersal.py` | Shufersal's endpoints, address matching, stock check, cart read-back |
+| `src/cart/shufersal.py` | Shufersal's endpoints, address matching, cart read-back (and the stock question `src/stock/` asks) |
+| `src/cart/interact.py` | Address confirmation and terminal output, shared with the stock check |
 | `src/cart/base.py` | Shared types, the `FillReport`, removing products from the result |
 | `src/cli/main.py` | `--fill-cart`, `--clear-cart`, `--city/--street/--house-number` |
 | `config.json` → `cart` | Default address, window timeout, session folder (`data/sessions/`, not committed) |
@@ -44,7 +45,7 @@ Everything except the windows runs in a hidden browser.
 - **The address comes first.** Stock differs by delivery zone, even within a city, and checkout delivers to the address selected on the account.
 - **A guessed address is always confirmed.** Names are matched to the site's spelling (word order, abbreviations, names cut short). A typo gets the most similar name, and the run stops to ask.
 - **The SMS check is never bypassed.** It's the site's own protection for adding addresses.
-- **Stock is checked once,** before adding. Unbuyable products are removed from the result and listed; they aren't replaced.
+- **Stock is checked before optimizing** (`docs/STOCK_CHECK.md`), so the optimizer can choose another product or chain. Cart filling only reads the cart back as a last safety check: a product it dropped or holds at 0 is removed from the result and listed, not replaced. The address is confirmed once per run, shared with the stock check.
 - **Earlier cart lines are left alone and listed, unless `--clear-cart` is given.** That flag removes them one by one, because the site's "empty cart" button doesn't keep the cart empty. On the logged-in cart, "add" sets a line's quantity, so ours goes on top of what's there.
 - **One adapter per chain.** A new chain adds a class like `ShufersalCart` to `ADAPTERS`.
 

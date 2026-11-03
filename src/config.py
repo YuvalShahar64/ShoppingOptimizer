@@ -116,6 +116,18 @@ class CartSettings(BaseModel):
         return _resolve(self.session_directory)
 
 
+class StockSettings(BaseModel):
+    model_config = _SECTION
+
+    # Where each chain's stock answers for an address are kept for the day.
+    cache_directory: str
+
+    @property
+    def cache_path(self) -> Path:
+        """cache_directory, resolved against the project root when relative."""
+        return _resolve(self.cache_directory)
+
+
 class Settings(BaseModel):
     model_config = _SECTION
 
@@ -123,6 +135,7 @@ class Settings(BaseModel):
     database: DatabaseSettings
     optimizer: OptimizerSettings
     cart: CartSettings
+    stock: StockSettings
 
     @model_validator(mode="after")
     def _delivery_for_every_target_chain(self):

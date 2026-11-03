@@ -14,9 +14,13 @@ Every line says which products serve it, by exactly one of:
 
 Every line may name a brand. Without one, any brand serves the line, including
 the chains' own store brands; with one, only that brand does.
+
+A line may also say which of its products a chain can't deliver to the
+shopper's address (`unavailable`, chain_id -> barcodes; set by the stock check,
+src/stock/). Those products are skipped at that chain only.
 """
 import math
-from typing import Annotated, List, Literal, Optional, Tuple, Union
+from typing import Annotated, Dict, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -31,11 +35,21 @@ class _Line(BaseModel):
     brand: Optional[str] = Field(default=None, min_length=1)
     category: Optional[str] = Field(default=None, min_length=1)
     barcodes: Optional[List[str]] = Field(default=None, min_length=1)
+    # chain_id -> barcodes that chain can't deliver to the shopper's address.
+    unavailable: Dict[str, List[str]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _one_way_to_match(self):
         if (self.category is None) == (self.barcodes is None):
             raise ValueError("a line needs exactly one of category or barcodes")
+        return self
+
+    @model_validator(mode="after")
+    def _unavailable_are_the_lines_own(self):
+        if self.barcodes is not None:
+            foreign = {b for codes in self.unavailable.values() for b in codes} - set(self.barcodes)
+            if foreign:
+                raise ValueError(f"unavailable lists barcodes that aren't the line's: {sorted(foreign)}")
         return self
 
 

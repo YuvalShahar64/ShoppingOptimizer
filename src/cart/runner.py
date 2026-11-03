@@ -15,25 +15,21 @@ SMS code a chain sends before a new address is saved to the account.
 
 Only Shufersal has an adapter so far; other chains are reported as unsupported.
 """
-import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from src.cart.base import AddressError, CartError, cart_items, remove_products
+from src.cart.interact import Confirm, Notify, ask, confirm_address, to_stderr
 from src.cart.shufersal import ShufersalCart
 from src.chains import LABELS_BY_CHAIN_ID
 from src.config import AddressSettings, settings
 
 ADAPTERS = {"Shufersal": ShufersalCart}
-
-Notify = Callable[[str], None]
-# Asks the shopper a yes/no question.
-Confirm = Callable[[str], bool]
 
 
 @dataclass
@@ -45,13 +41,15 @@ class Handoff:
 
 
 def fill_carts(result: Dict[str, Any], address: AddressSettings, clear: bool = False,
-               notify: Optional[Notify] = None, confirm: Optional[Confirm] = None) -> List[Handoff]:
+               notify: Optional[Notify] = None, confirm: Optional[Confirm] = None,
+               confirmed: Collection[str] = ()) -> List[Handoff]:
     """Fills the account's cart of each chain of an optimizer result, after
     removing the lines already in it if `clear`. An address the site doesn't
     know, or a closest match the shopper doesn't confirm, raises AddressError;
-    other failures are reported in the chain's "cart" entry."""
-    notify = notify or _to_stderr
-    confirm = confirm or _ask
+    other failures are reported in the chain's "cart" entry. `confirmed` holds
+    address labels the shopper already confirmed in this run (the stock check)."""
+    notify = notify or to_stderr
+    confirm = confirm or ask
     wait_ms = settings.cart.checkout_window_minutes * 60_000
     handoffs = []
     with sync_playwright() as playwright:
@@ -66,7 +64,7 @@ def fill_carts(result: Dict[str, Any], address: AddressSettings, clear: bool = F
                 _log_in(playwright, adapter, session, chain["chain_name"], wait_ms, notify)
                 with _cart(playwright, adapter, session, headless=True) as cart:
                     destination = cart.find_address(address)
-                _confirm_address(destination, chain["chain_name"], confirm)
+                confirm_address(chain["chain_name"], destination.label, destination.notes, confirm, confirmed)
                 address_id = destination.saved_id
                 if address_id is None:
                     notify(f"{chain['chain_name']}: adding {destination.label} to your account. "
@@ -92,7 +90,7 @@ def fill_carts(result: Dict[str, Any], address: AddressSettings, clear: bool = F
 def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
     """Tells the shopper, before any checkout window opens, what each cart holds
     and what was taken off the list."""
-    notify = notify or _to_stderr
+    notify = notify or to_stderr
     for chain in result.get("chains", []):
         cart = chain.get("cart")
         if cart is None:
@@ -129,7 +127,7 @@ def summarize(result: Dict[str, Any], notify: Optional[Notify] = None) -> None:
 def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify] = None) -> None:
     """Opens a window on each filled cart's checkout, and waits until the
     shopper closes them all, or `minutes` pass."""
-    notify = notify or _to_stderr
+    notify = notify or to_stderr
     if not handoffs:
         return
     with sync_playwright() as playwright:
@@ -151,13 +149,6 @@ def open_checkout(handoffs: List[Handoff], minutes: int, notify: Optional[Notify
                 context.storage_state(path=str(handoff.session))
         finally:
             browser.close()
-
-
-def _confirm_address(destination, chain_name: str, confirm: Confirm) -> None:
-    """An address inferred from one the site doesn't know is used only if the shopper says so."""
-    if destination.notes and not confirm(
-            f"{chain_name}: {'; '.join(destination.notes)}. Deliver to {destination.label}? [y/N] "):
-        raise AddressError(f"Delivery to {destination.label} wasn't confirmed")
 
 
 def _log_in(playwright, adapter, session: Path, chain_name: str, wait_ms: int, notify: Notify) -> None:
@@ -217,16 +208,3 @@ def _pause(windows) -> None:
                 pass
 
 
-def _ask(question: str) -> bool:
-    # On stderr, since stdout carries the JSON result. No answer (or no
-    # terminal) means no.
-    sys.stderr.buffer.write(question.encode("utf-8"))
-    sys.stderr.flush()
-    answer = sys.stdin.readline().strip().lower()
-    return answer in ("y", "yes", "כ", "כן")
-
-
-def _to_stderr(message: str) -> None:
-    # UTF-8 regardless of the console's code page, as the CLI writes its JSON.
-    sys.stderr.buffer.write((message + "\n").encode("utf-8"))
-    sys.stderr.flush()
